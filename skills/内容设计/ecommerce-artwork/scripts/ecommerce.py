@@ -31,59 +31,7 @@ OTHER_IMAGES = {
     ".raw",
 }
 USAGE = "请指定一张图片、上传附件，或告诉我桌面的文件名或文件夹名。只有在范围明确后才处理。"
-LIMIT = "普通无描边抠图每张预计 0.5 算粒。同一底稿换尺寸和导出白底、透明版在本地完成。"
-
-
-def single_file():
-    return home() / "preferences" / "ordinary-object.json"
-
-
-def single_scope(key):
-    # Bind a grant to the exact service, credential, operation and cost.
-    # Never export this private record or infer a grant just from having a key.
-    from picwish_api import HOST
-
-    endpoint, half, _, _, params = art.ROUTES["cutout"]
-    return {
-        "version": 1,
-        "host": HOST,
-        "endpoint": endpoint,
-        "parameters": params,
-        "key_ref": art.digest(["one-object", key]),
-        "half_credits": half,
-    }
-
-
-def permitted(key):
-    location = single_file()
-    if not location.is_file() or location.is_symlink():
-        return False
-    try:
-        grant = json.loads(art.read_small(location, 4096))
-    except (ValueError, OSError, Issue):
-        return False
-    return art.ROUTES["cutout"][1] == 1 and grant == single_scope(key)
-
-
-def preference(args):
-    target = single_file()
-    if args.require_quote:
-        target.unlink(missing_ok=True)
-        enabled = False
-    else:
-        if art.ROUTES["cutout"][1] != 1:
-            raise Issue("普通抠图价格已变化，请重新核对授权。")
-        key = api_key()
-        art.save(target, single_scope(key))
-        enabled = permitted(key)
-    return {
-        "single_authorized": enabled,
-        "single_limit": "0.5" if enabled else "0",
-        "batch_requires_quote": True,
-        "network": False,
-        "images_sent": 0,
-        "new_credits": "0",
-    }
+LIMIT = "普通抠图每张预计 0.5 算粒。每次扣算粒前先报算粒和人民币，等用户确认。同一底稿换尺寸和导出白底、透明版在本地完成。"
 
 
 class Choice(Issue):
@@ -362,7 +310,7 @@ def stage(args, work, files, scope, excluded):
     for s in sources:
         kinds[s["kind"]] = kinds.get(s["kind"], 0) + 1
     q.update(
-        expect=check,
+        input_digest=check,
         by_kind=kinds,
         excluded=len(excluded),
         examples=excluded[:8],
@@ -419,8 +367,11 @@ def workflow(args, work, make_client=None):
     if args.angle is not None and len(files) > 1:
         raise Issue("角度只用于单张，批量图片需逐张判断。")
     q, sources, excluded = stage(args, work, files, scope, excluded)
+    scope_id = q.pop("input_digest")
     if args.action == "quote":
-        return q
+        return art.present_quote(
+            work, q, with_balance=args.with_balance, scope=scope_id, make_client=make_client
+        )
     estimate = points(q["new_credits"])
     cap = points(args.max_credits) if args.max_credits is not None else None
     if q["unsettled_plan"] and set(q["phases"]) - {"local"}:
@@ -431,37 +382,13 @@ def workflow(args, work, make_client=None):
             "billing_hold": q["unsettled_plan"],
             "next": "上一批费用未核清。先用原计划号恢复，禁止重提。",
         }
-    if args.expect and q["expect"] != args.expect:
-        raise Issue("清单、原片、任务状态或报价已变化，请重新核对。")
-    using_preference = False
-    if (
-        estimate
-        and cap is None
-        and len(files) == 1
-        and scope is None
-        and not args.person
-        and not excluded
-        and single_file().is_file()
-        and not make_client
-    ):
-        auth = configured()
-        if not auth["key_configured"]:
-            return {**q, **auth}
-        key = api_key()
-        if permitted(key):
-            cap = points("0.5")
-            using_preference = True
-
-            def make_client():
-                return Client(key)
-
-    if estimate and (
-        cap is None or cap < estimate or ((len(files) > 1 or scope is not None) and not args.expect)
-    ):
+    if estimate and (cap is None or cap < estimate or not args.expect or not args.confirmed):
         return {
             **q,
             "needs_authorization": True,
-            "next": "先核对本批上传范围及预算。批量提交还需使用本次 expect 确认码。",
+            "confirmation_required": True,
+            "images_sent": 0,
+            "next": "请先用 quote --with-balance 报出算粒、折合人民币和需另付金额。每次扣算粒前均需用户明确确认。",
         }
     if estimate and not make_client:
         auth = configured()
@@ -475,7 +402,22 @@ def workflow(args, work, make_client=None):
         return {**q, "needs_recovery": True, "next": "请先查询已有任务。禁止重复提交。"}
     target.mkdir(mode=0o700, parents=True, exist_ok=False)
     if estimate:
-        run = art.execute(work, q["plan"], cap=min(cap, estimate), make_client=make_client)
+        try:
+            run = art.execute(
+                work,
+                q["plan"],
+                cap=min(cap, estimate),
+                make_client=make_client,
+                expect=args.expect,
+                confirmed=args.confirmed,
+                scope=scope_id,
+            )
+        except Exception:
+            try:
+                target.rmdir()  # Only our newly created empty destination.
+            except OSError:
+                pass
+            raise
     else:
         run = {"network": False, "saved_this_run": 0, "errors": {}, "blocked": []}
     errors = list(run["errors"].values())
@@ -483,7 +425,7 @@ def workflow(args, work, make_client=None):
         "plan": q["plan"],
         "requested": q["items"],
         "unique": q["unique_jobs"],
-        "used_single_preference": using_preference,
+        "pricing": run.get("pricing", q["pricing"]),
         "duplicates": q["duplicate_rows"],
         "reuse": q["by_kind"].get("reviewed", 0),
         "cached": q["phases"].get("saved", 0),
@@ -501,7 +443,7 @@ def workflow(args, work, make_client=None):
     if errors and not report["billing_hold"] and not run["saved_this_run"] and not run.get("groups"):
         report["status"] = "not_submitted"
         report["charged"] = "0"
-        report["next"] = "未创建新任务。请检查余额或账户访问，再走原始报价。"
+        report["next"] = "未创建新任务。请检查余额或账户访问，按剩余范围重新报价。"
     elif errors or report["billing_hold"]:
         report["status"] = "needs_recovery"
         report["needs_recovery"] = True
@@ -510,6 +452,9 @@ def workflow(args, work, make_client=None):
         report["status"] = "partial"
     else:
         report["status"] = "ready_for_review"
+    report["charged_reference_cny"] = (
+        art.money(report["charged"])["reference_cost_cny"] if report["charged"] is not None else None
+    )
     return report
 
 
@@ -526,14 +471,6 @@ def parser():
         mode = cmd.add_mutually_exclusive_group()
         mode.add_argument("--skip-key-check", action="store_true")
         mode.add_argument("--verify", action="store_true")
-    policy = sub.add_parser(
-        "policy",
-        allow_abbrev=False,
-        help="Remember or cancel explicit permission for one ordinary object cutout.",
-    )
-    choice = policy.add_mutually_exclusive_group(required=True)
-    choice.add_argument("--allow-single", action="store_true")
-    choice.add_argument("--require-quote", action="store_true")
     auth = sub.add_parser("auth", allow_abbrev=False)
     modes = auth.add_mutually_exclusive_group()
     modes.add_argument("--gui", action="store_true")
@@ -552,8 +489,19 @@ def parser():
         cmd.add_argument("--angle", type=float)
         cmd.add_argument("--jpg", action="store_true")
         cmd.add_argument("--out")
-        cmd.add_argument("--expect")
-        cmd.add_argument("--max-credits", type=points)
+        if action == "quote":
+            cmd.add_argument(
+                "--with-balance",
+                action="store_true",
+                help="Check balance to issue a one-use quote. No uploads.",
+            )
+            cmd.set_defaults(expect=None)
+        else:
+            cmd.add_argument("--expect")
+            cmd.add_argument("--max-credits", type=points)
+            cmd.add_argument(
+                "--confirmed", action="store_true", help="Only after the user confirms this exact quote."
+            )
         cmd.add_argument("--work", type=Path)
     cmd = sub.add_parser("remember", allow_abbrev=False)
     cmd.add_argument("--reviewed", action="store_true")
@@ -568,8 +516,6 @@ def parser():
 
 
 def run(args):
-    if args.action == "policy":
-        return preference(args)
     if args.action == "auth":
         return authorize(args.gui, args.stdin, args.replace)
     if args.action in ("setup", "doctor"):
@@ -581,13 +527,12 @@ def run(args):
             "images_sent": 0,
             "new_credits": "0",
             "notice": LIMIT,
+            "quote_required_before_charge": True,
+            "skill_version": "1.1.0",
             "verified": False,
         }
         if not args.skip_key_check:
             result.update(configured())
-            result["single_authorized"] = bool(
-                result["key_configured"] and single_file().is_file() and permitted(api_key())
-            )
             if args.verify and result["key_configured"]:
                 result["balance"] = Client(api_key()).balance()["total"]
                 result["verified"] = True

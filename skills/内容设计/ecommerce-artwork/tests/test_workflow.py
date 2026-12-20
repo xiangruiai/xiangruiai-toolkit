@@ -74,6 +74,8 @@ class UserWorkflow(unittest.TestCase):
         local_change.write_text("locally edited", encoding="utf8")
         with self.assertRaises(ValueError):
             install(location.parent)
+        with self.assertRaises(ValueError):
+            install(location.parent, upgrade=True)
         self.assertEqual(local_change.read_text("utf8"), "locally edited")
 
     def test_installer_avoids_duplicate_codex_discovery(self):
@@ -94,7 +96,17 @@ class UserWorkflow(unittest.TestCase):
 
     def test_single_desktop_and_reuse(self):
         original = self.photo("白色 杯.png")
-        first = self.call("cutout", "--desktop", "白色 杯", "--max-credits", "0.5")
+        q = self.call("quote", "--desktop", "白色 杯", "--with-balance")
+        first = self.call(
+            "cutout",
+            "--desktop",
+            "白色 杯",
+            "--max-credits",
+            "0.5",
+            "--confirmed",
+            "--expect",
+            q["expect"],
+        )
         self.assertEqual(first["status"], "ready_for_review")
         self.assertEqual(first["balance_change"], first["charged"])
         self.assertEqual(first["charged"], "0.5")
@@ -145,17 +157,28 @@ class UserWorkflow(unittest.TestCase):
             (),
             ("--max-credits", "0"),
             ("--max-credits", "1"),
-            ("--max-credits", "0.5", "--expect", q["expect"]),
+            ("--max-credits", "0.5", "--expect", "a" * 64, "--confirmed"),
         ]:
             self.assertTrue(self.call("cutout", *scope, *opts)["needs_authorization"])
         self.assertFalse(q["network"])
         self.assertEqual(self.fake.checks, 0)
+        q = self.call("quote", *scope, "--with-balance")
         self.photo("新品/一号.png", "photo2.png")
         with self.assertRaises(art.Issue):
-            self.call("cutout", *scope, "--max-credits", "1", "--expect", q["expect"])
+            self.call("cutout", *scope, "--max-credits", "1", "--expect", q["expect"], "--confirmed")
         self.assertEqual(self.fake.sent, 0)
         self.photo(source)
-        run = self.call("cutout", *scope, "--max-credits", "1", "--expect", q["expect"], "--sizes", "256")
+        run = self.call(
+            "cutout",
+            *scope,
+            "--max-credits",
+            "1",
+            "--expect",
+            q["expect"],
+            "--confirmed",
+            "--sizes",
+            "256",
+        )
         self.assertEqual(self.fake.sent, 2)
         self.assertEqual(run["duplicates"], 1)
         self.assertEqual(run["results"]["framed"], 2)
@@ -194,7 +217,18 @@ class UserWorkflow(unittest.TestCase):
         original = self.photo("新品/photo.png")
         dest = self.desk / "新品/result"
         with self.assertRaises(art.Issue):
-            self.call("cutout", "--input", original, "--out", self.desk, "--max-credits", "0.5")
+            self.call(
+                "cutout",
+                "--input",
+                original,
+                "--out",
+                self.desk,
+                "--max-credits",
+                "0.5",
+                "--confirmed",
+                "--expect",
+                "a" * 64,
+            )
         with self.assertRaises(art.Issue):
             self.call("cutout", "--input", original, "--angle", "nan", "--max-credits", "0.5")
         with self.assertRaises(art.Issue):
@@ -233,7 +267,7 @@ class UserWorkflow(unittest.TestCase):
     def test_requires_configuration_before_network(self):
         file = self.photo("sample.png")
         with patch.object(credentials, "system_secret", return_value=None):
-            args = self.args("cutout", "--input", file, "--max-credits", "0.5")
+            args = self.args("quote", "--input", file, "--with-balance")
             result = ec.workflow(args, self.work)
         self.assertFalse(result["key_configured"])
         self.assertIn("API Key", result["next"])
@@ -273,44 +307,120 @@ class UserWorkflow(unittest.TestCase):
             self.assertNotIn("PICWISH_API_KEY", runtime.child_env())
             self.assertEqual(credentials.configured()["source"], "environment")
 
-    def test_opt_in_survives_a_new_call_but_never_covers_batches_or_other_accounts(self):
-        photo = self.photo("文件夹/图片.png")
-        another = self.photo("图片.png", "photo2.png")
-        key = "synthetic-test-profile"
+    def test_quote_required_even_for_one_and_legacy_preference_is_ignored(self):
+        file = self.photo("新品.png")
+        old = self.sandbox / "account/preferences/ordinary-object.json"
+        old.parent.mkdir(parents=True)
+        old.write_text('{"version":1}', encoding="utf8")
+        for flags in [(), ("--max-credits", "0.5"), ("--max-credits", "0.5", "--confirmed")]:
+            r = self.call("cutout", "--input", file, *flags)
+            self.assertTrue(r["needs_authorization"])
+            self.assertEqual(r["pricing"]["reference_cost_cny"], "0.04")
+            self.assertFalse(r["network"])
+        self.assertEqual(self.fake.checks, 0)
+        offline = self.call("quote", "--input", file)
+        self.assertNotIn("expect", offline)
+        self.assertIsNone(offline["pricing"]["additional_cash_cny"])
+        q = self.call("quote", "--with-balance", "--input", file)
+        self.assertEqual(q["pricing"]["additional_cash_cny"], "0.00")
+        self.assertEqual(q["images_sent"], 0)
+        self.assertEqual(self.fake.checks, 1)
+        self.assertEqual(self.fake.sent, 0)
+        flags = ["--max-credits", "0.5", "--expect", q["expect"]]
+        self.assertTrue(self.call("cutout", "--input", file, *flags)["needs_authorization"])
+        self.fake.account_ref = "other-account"
+        with self.assertRaises(art.Issue):
+            self.call("cutout", "--input", file, *flags, "--confirmed")
+        self.assertEqual(self.fake.sent, 0)
+        self.fake.account_ref = "demo-account"
+        self.assertTrue(
+            self.call("cutout", "--input", file, *flags, "--confirmed", "--sizes", "256")["charged"]
+        )
+        self.assertEqual(self.fake.sent, 1)
 
-        def work(*args):
-            with art.exclusive(self.work):
-                return ec.workflow(self.args("cutout", "--sizes", "256", *args), self.work)
+    def test_one_time_quote_even_after_balance_drops(self):
+        f = self.photo("one.png")
+        q = self.call("quote", "--with-balance", "--input", f)
+        flags = ["cutout", "--input", f, "--max-credits", "0.5", "--expect", q["expect"], "--confirmed"]
+        self.fake.funds = art.points("0")
+        stopped = self.call(*flags)
+        self.assertEqual(stopped["status"], "not_submitted")
+        self.assertEqual(stopped["charged"], "0")
+        self.assertEqual(stopped["pricing"]["additional_cash_cny"], "19.90")
+        self.fake.funds = art.points("40")
+        with self.assertRaises(art.Issue):
+            self.call(*flags)
+        self.assertEqual(self.fake.sent, 0)
 
-        with (
-            patch.dict(os.environ, PICWISH_API_KEY=key),
-            patch.object(ec, "Client", return_value=self.fake),
-        ):
-            self.assertTrue(work("--input", photo)["needs_authorization"])
-            enabled = ec.run(self.args("policy", "--allow-single"))
-            self.assertTrue(enabled["single_authorized"])
-            self.assertNotIn(key, ec.single_file().read_text("utf8"))
-            self.assertEqual(self.fake.checks, 0)
-            self.assertTrue(work("--input", photo, "--max-credits", "0")["needs_authorization"])
-            self.assertTrue(work("--input", photo, "--person")["needs_authorization"])
-            self.assertTrue(work("--input", photo, another)["needs_authorization"])
-            self.assertTrue(work("--desktop-folder", "文件夹")["needs_authorization"])
-            with patch.dict(os.environ, PICWISH_API_KEY="different-synthetic-account"):
-                self.assertTrue(work("--input", photo)["needs_authorization"])
-                self.assertFalse(ec.run(self.args("doctor"))["single_authorized"])
-            self.assertEqual(self.fake.sent, 0)
-            self.assertTrue(ec.run(self.args("doctor"))["single_authorized"])
-            run = work("--desktop", "图片")
-            self.assertTrue(run["used_single_preference"])
-            self.assertEqual(run["charged"], "0.5")
-            self.assertFalse(ec.run(self.args("policy", "--require-quote"))["single_authorized"])
-            self.assertTrue(work("--input", photo)["needs_authorization"])
-            self.assertEqual(self.fake.sent, 1)
+    def test_with_balance_cannot_issue_code_for_insufficient_or_unavailable_funds(self):
+        f = self.photo("two.png")
+        self.fake.funds = art.points("0")
+        q = self.call("quote", "--input", f, "--with-balance")
+        self.assertTrue(q["insufficient_balance"])
+        self.assertNotIn("expect", q)
+        self.assertEqual(q["pricing"]["shortfall_credits"], "0.5")
+        self.assertEqual(q["pricing"]["additional_cash_cny"], "19.90")
+        with patch.object(self.fake, "balance", side_effect=art.Issue("simulated unavailable")):
+            q = self.call("quote", "--input", f, "--with-balance")
+        self.assertNotIn("expect", q)
+        self.assertEqual(q["balance_error"], "simulated unavailable")
+        self.assertIsNone(q["pricing"]["additional_cash_cny"])
+        self.assertEqual(self.fake.sent, 0)
+
+    def test_cny_reference_is_not_the_cash_needed(self):
+        for credits, balance, cost, top_up in [
+            ("0", None, "0.00", "0.00"),
+            ("0.5", "1", "0.04", "0.00"),
+            ("3", "2.5", "0.24", "19.90"),
+            ("100", "80", "7.90", "19.90"),
+            ("2000", "1800", "158.00", "19.90"),
+            ("2000", "1000", "158.00", "79.00"),
+            ("2000", "0", "158.00", "158.00"),
+            ("2000", None, "158.00", None),
+            ("12000", "0", "948.00", "647.00"),
+            ("500001", "0", "39500.08", None),
+        ]:
+            with self.subTest(credits=credits, balance=balance):
+                price = art.money(credits, balance)
+                self.assertEqual(price["reference_cost_cny"], cost)
+                self.assertEqual(price["additional_cash_cny"], top_up)
+        self.assertEqual(art.money(".5")["unrounded_cny"], "0.0395")
+        self.assertEqual(art.estimate(4000, balance=1800)["pricing"]["additional_cash_cny"], "19.90")
+        self.assertTrue(art.money(2000, 0)["permanent_pack_estimate"]["multiple_purchases"])
+
+    def test_advanced_route_cannot_submit_without_a_confirmed_quote(self):
+        self.photo("retouch.png")
+        quote = art.quote_rows([(self.desk / "retouch.png", "retouch", None, "", "")], self.work)
+        self.assertEqual(quote["pricing"]["reference_cost_cny"], "0.24")
+        args = dict(cap="3", make_client=lambda: self.fake)
+        with self.assertRaises(art.Issue):
+            art.execute(self.work, quote["plan"], **args)
+        receipt = art.present_quote(self.work, quote, with_balance=True, make_client=lambda: self.fake)
+        with self.assertRaises(art.Issue):
+            art.execute(self.work, quote["plan"], expect=receipt["expect"], **args)
+        self.assertEqual(self.fake.sent, 0)
+        self.fake.spends[1] = "3"
+        run = art.execute(self.work, quote["plan"], expect=receipt["expect"], confirmed=True, **args)
+        self.assertEqual(run["pricing"]["reference_cost_cny"], "0.24")
+        self.assertEqual(run["saved_this_run"], 1)
 
     def test_reconcile_and_account_change(self):
         photo = self.photo("photo.png")
+        q = self.call("quote", "--input", photo, "--with-balance")
+        self.fake.checks = 0
         self.fake.fail = "reconcile"
-        run = self.call("cutout", "--input", photo, "--max-credits", ".5", "--sizes", "256")
+        run = self.call(
+            "cutout",
+            "--input",
+            photo,
+            "--max-credits",
+            ".5",
+            "--sizes",
+            "256",
+            "--expect",
+            q["expect"],
+            "--confirmed",
+        )
         self.assertEqual(run["status"], "needs_recovery")
         self.assertIsNone(run["charged"])
         self.assertEqual(run["plan"], run["billing_hold"])

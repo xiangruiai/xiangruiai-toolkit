@@ -221,16 +221,16 @@ codex plugin add xiangrui-taskboard@vantasma-codex
 
 | Skill | 用途 | 详情 |
 |---|---|---|
-| `ecommerce-artwork` | **电商美工**　用自然语言抠单图或批量处理桌面文件夹，先去重和报价，输出纯白主图、透明稿与待复核清单。独立 MIT，允许商用 | [安装与用法](skills/内容设计/ecommerce-artwork/README.md) |
+| `ecommerce-artwork` | **电商美工**　用自然语言抠单图或批量处理桌面文件夹，先去重，按算粒和人民币报价，确认后输出纯白主图、透明稿与待复核清单。独立 MIT，允许商用 | [安装与用法](skills/内容设计/ecommerce-artwork/README.md) |
 | `xiangrui-video` | **知识视频产线**：丢一个主题或公众号链接 → 60-90s 竖屏知识科普成片（配音/字幕/CSS动画逐帧录制/封面全自动），品牌框架可换皮 | [README](skills/内容设计/xiangrui-video/README.md) |
 | `wechat-editorial` | **公众号排版 v3**：Markdown / Obsidian 一键转可粘贴的公众号 HTML，支持 base64 图片、翠绿卡片风、品牌动态尾卡和自动合规校验 | [README](skills/内容设计/wechat-editorial/README.md) |
 | `group-daily` | **群日报**：一个微信群一天的聊天 → 杂志风 HTML + PNG（依赖 [vchat CLI](cli/vchat)） | [README](skills/内容设计/group-daily/README.md) |
 | `group-daily-newspaper` | **群报**：微信群一天聊天 → 人民日报式 A3 报纸版，AI 自适应 2/4/6 版、每版精确等高、可印刷彩打（依赖 [vchat CLI](cli/vchat)） | [README](skills/内容设计/group-daily-newspaper/README.md) |
 | `ming-li` | **祥瑞命理**：八字四家合一 + 紫微 + 六爻 → 新中式古典风 HTML 卷轴 + PNG 长图 | [README](skills/内容设计/ming-li/README.md) |
 
-把下面这段发给本机 Agent 就能安装电商美工，并授权日后指定的单张普通抠图。
+把下面这段发给本机 Agent，安装电商美工。单图和批量都在扣算粒前报价。
 
-> 请从 https://github.com/xiangruiai/xiangruiai-toolkit 只安装 skills/内容设计/ecommerce-artwork 的「电商美工」。按 README 完成自检，缺 API Key 时提醒我并打开本机隐藏输入框，验证只查余额。记住我的授权。以后我指定单张商品图说“抠图”时，允许把这张图交给佐糖做普通抠图，每张最多 0.5 算粒。批量先报价。
+> 请从 https://github.com/xiangruiai/xiangruiai-toolkit 只安装 skills/内容设计/ecommerce-artwork 的「电商美工」。完成自检，缺佐糖 API Key 时提醒我并打开本机隐藏输入框，验证只查余额。每次扣算粒前先报算粒、折合人民币和需另付的金额，等我确认再处理。能免费复用的直接做。
 
 ### 📊 数据抓取
 
