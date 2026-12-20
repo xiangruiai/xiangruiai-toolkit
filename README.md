@@ -2,7 +2,7 @@
 
 > 万涂幻象开源工具箱。
 >
-> 含 1 个 Web 应用（祥瑞白板录制工具）+ 1 个 macOS 安装包（DeepSeek Harness 桌面壳）+ 1 个 CLI（vchat 微信本地数据工具）+ 1 个 Codex 插件（祥瑞任务面板）+ 1 个 Claude Code 插件（xiangrui-hud 状态栏）+ 20 个 Skill（按领域分 8 类）+ 公开内容归档 + GitHub 个人介绍。
+> 含 1 个 Web 应用（祥瑞白板录制工具）+ 1 个 macOS 安装包（DeepSeek Harness 桌面壳）+ 1 个 CLI（vchat 微信本地数据工具）+ 1 个 Codex 插件（祥瑞任务面板）+ 1 个 Claude Code 插件（xiangrui-hud 状态栏）+ 21 个 Skill（按领域分 8 类）+ 公开内容归档 + GitHub 个人介绍。
 
 ---
 
@@ -44,7 +44,7 @@ xiangruiai-toolkit/
 │   └── group-daily/xiangrui-community/ ← 社区群日报脱敏公开归档
 ├── docs/
 │   └── profile.md                    ← GitHub 个人介绍页
-└── skills/                              ← 20 个 Skill，按领域分 8 类
+└── skills/                              ← 21 个 Skill，按领域分 8 类
     ├── Agent能力/
     │   └── discover-local-capabilities/ 完整扫描本机能力并建立自然语言路由闭环
     ├── 上下文管理/
@@ -63,6 +63,7 @@ xiangruiai-toolkit/
     │   ├── im-digest/                   小时情报 · 跨微信与飞书的个人行动摘要（一天多档）
     │   └── group-activity-base/         微信群活跃度 → 飞书多维表格 + 仪表盘
     ├── 内容设计/
+    │   ├── ecommerce-artwork/           电商美工（商品抠图、白底主图、透明底稿，独立 MIT）
     │   ├── xiangrui-video/               知识科普视频全自动产线（主题/链接 → 成片）
     │   ├── wechat-editorial/             公众号排版 v3 · md 一键转可粘贴 HTML
     │   ├── group-daily/                 微信群杂志风日报
@@ -173,7 +174,7 @@ codex plugin add xiangrui-taskboard@vantasma-codex
 
 ## 6. Skills
 
-20 个 Skill 按领域分 8 类，分别归在 `skills/<领域>/` 下，可单独取用。
+21 个 Skill 按领域分 8 类，分别归在 `skills/<领域>/` 下，可单独取用。
 
 ### 上下文管理
 
@@ -220,11 +221,16 @@ codex plugin add xiangrui-taskboard@vantasma-codex
 
 | Skill | 用途 | 详情 |
 |---|---|---|
+| `ecommerce-artwork` | **电商美工**　用自然语言抠单图或批量处理桌面文件夹，先去重和报价，输出纯白主图、透明稿与待复核清单。独立 MIT，允许商用 | [安装与用法](skills/内容设计/ecommerce-artwork/README.md) |
 | `xiangrui-video` | **知识视频产线**：丢一个主题或公众号链接 → 60-90s 竖屏知识科普成片（配音/字幕/CSS动画逐帧录制/封面全自动），品牌框架可换皮 | [README](skills/内容设计/xiangrui-video/README.md) |
 | `wechat-editorial` | **公众号排版 v3**：Markdown / Obsidian 一键转可粘贴的公众号 HTML，支持 base64 图片、翠绿卡片风、品牌动态尾卡和自动合规校验 | [README](skills/内容设计/wechat-editorial/README.md) |
 | `group-daily` | **群日报**：一个微信群一天的聊天 → 杂志风 HTML + PNG（依赖 [vchat CLI](cli/vchat)） | [README](skills/内容设计/group-daily/README.md) |
 | `group-daily-newspaper` | **群报**：微信群一天聊天 → 人民日报式 A3 报纸版，AI 自适应 2/4/6 版、每版精确等高、可印刷彩打（依赖 [vchat CLI](cli/vchat)） | [README](skills/内容设计/group-daily-newspaper/README.md) |
 | `ming-li` | **祥瑞命理**：八字四家合一 + 紫微 + 六爻 → 新中式古典风 HTML 卷轴 + PNG 长图 | [README](skills/内容设计/ming-li/README.md) |
+
+把下面这段发给本机 Agent 就能安装电商美工，并授权日后指定的单张普通抠图。
+
+> 请从 https://github.com/xiangruiai/xiangruiai-toolkit 只安装 skills/内容设计/ecommerce-artwork 的「电商美工」。按 README 完成自检，缺 API Key 时提醒我并打开本机隐藏输入框，验证只查余额。记住我的授权。以后我指定单张商品图说“抠图”时，允许把这张图交给佐糖做普通抠图，每张最多 0.5 算粒。批量先报价。
 
 ### 📊 数据抓取
 
@@ -291,7 +297,7 @@ cp -r skills/飞书办公/feishu-proposal ~/.claude/skills/
 
 ## License
 
-仓库根目录内容采用 [MIT + 个人学习用途附加条款](LICENSE)。存在独立许可证的组件以组件目录为准，例如 `wechat-editorial` 依据上游要求采用 [AGPL-3.0-or-later](skills/内容设计/wechat-editorial/LICENSE)。
+仓库根目录内容采用 [MIT + 个人学习用途附加条款](LICENSE)。存在独立许可证的组件以组件目录为准。[电商美工](skills/内容设计/ecommerce-artwork/) 单独采用 [MIT](skills/内容设计/ecommerce-artwork/LICENSE)，允许个人和公司商用。`wechat-editorial` 依据上游要求采用 [AGPL-3.0-or-later](skills/内容设计/wechat-editorial/LICENSE)。
 
 Copyright © 2026 xiangruiai (李祥瑞 / 万涂幻象)
 

@@ -1,0 +1,4 @@
+interface:
+  display_name: "电商美工"
+  short_description: "一张或批量商品图去背景，交付纯白主图、透明底稿和复核清单"
+  default_prompt: "用 $ecommerce-artwork 把这张商品图抠出来，保留细节，给我白底主图和透明图。"

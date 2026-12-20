@@ -1,0 +1,9 @@
+{
+  "name": "ecommerce-artwork-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local renderer for the Ecommerce Artwork agent skill",
+  "license": "MIT",
+  "engines": {"node": ">=20.9"},
+  "dependencies": {"sharp": "0.35.5"}
+}
