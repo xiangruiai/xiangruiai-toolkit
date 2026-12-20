@@ -26,6 +26,7 @@ os.environ.pop("PICWISH_API_KEY", None)
 
 class Offline:
     def __init__(self, img):
+        self.account_ref = "demo-account"
         self.funds = D(40)
         self.img = img
         self.spends = {}
@@ -111,8 +112,21 @@ class TestArt(unittest.TestCase):
 
     def go(self, quote, cap="1", workers=1):
         with art.exclusive(self.work):
+            # Simulate a separately accepted quote; execution rechecks the live balance.
+            ticket = art.present_quote(
+                self.work,
+                quote,
+                with_balance=cap is not None,
+                make_client=lambda: Offline(self.offline.img),
+            )
             return art.execute(
-                self.work, quote["plan"], cap=cap, workers=workers, make_client=lambda: self.offline
+                self.work,
+                quote["plan"],
+                cap=cap,
+                workers=workers,
+                make_client=lambda: self.offline,
+                confirmed=cap is not None,
+                expect=ticket.get("expect"),
             )
 
     def job(self):
@@ -333,7 +347,7 @@ class TestArt(unittest.TestCase):
         self.assertIn(self.offline.sent, [2, 3])
         self.offline.fail = None
         self.assertFalse(self.go(q, None, 2)["errors"])
-        self.assertFalse(self.go(q, "2", 2)["errors"])
+        self.assertFalse(self.go(self.plan("abcd"), "2", 2)["errors"])
         self.assertEqual(self.offline.sent, 4)
 
     def test_20_local(self):

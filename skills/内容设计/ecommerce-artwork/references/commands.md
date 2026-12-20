@@ -16,23 +16,28 @@ python3 -B scripts/ecommerce.py doctor --verify
 - macOS 用钥匙串，Windows 用凭据管理器，Linux 桌面用 Secret Service 与 `secret-tool`，弹窗还需 `zenity`。无 GUI 可在交互终端执行 `auth` 隐藏输入，或让宿主管理秘密变量。`auth --stdin` 只接可信秘密管道，禁止把密钥放在命令行、重定向文本或普通聊天里。
 - 运行目录默认是用户数据目录下的 `ecommerce-artwork`，macOS 在 `~/Library/Application Support`，Windows 在 `%LOCALAPPDATA%`，Linux 在 `$XDG_DATA_HOME` 或 `~/.local/share`。托管技能可复用宿主分配的运行目录。设置 `ECOMMERCE_ARTWORK_HOME` 可指定独立的绝对路径。不要放入公开仓库、交付目录或多人共享盘。
 
-## 让新对话也能直接抠一张
+## 报价、确认和交付
 
-只在用户明确要求记住单张授权且已配置本人凭据后运行 `python3 -B scripts/ecommerce.py policy --allow-single`。该指令只在本机记录一条偏好，绑定当前密钥与普通物品抠图参数，不保存明文密钥。`doctor` 中的 `single_authorized` 表示当前密钥是否匹配。换密钥后旧记录不适用。
-
-以后收到单张商品图的抠图请求，直接用 `python3 -B scripts/ecommerce.py cutout --desktop "黑杯"`，脚本按每次 0.5 算粒限制处理。没有对应授权时会返回报价。文件夹即使只有一张，也要走批量确认。人像、精修和任何其他操作不能借用这个授权。用户只想本地处理时始终加 `--max-credits 0`。用户说“以后都先报价”时执行 `python3 -B scripts/ecommerce.py policy --require-quote` 取消。不要把安装或输入密钥本身当成单张授权。
-
-## 选择、报价和交付
+单张与批量遵守相同流程。选择下列与需求对应的命令。`quote` 默认离线。计划收费时加 `--with-balance`，只查询可用余额，不上传图片。若全是本地任务，则不查账户。
 
 ```sh
-python3 -B scripts/ecommerce.py quote --input "/path/to/photo.jpg"
-python3 -B scripts/ecommerce.py cutout --desktop "黑杯" --max-credits 0.5
-python3 -B scripts/ecommerce.py cutout --input "/path/to/master.png" --max-credits 0 --sizes 1600 --jpg
-python3 -B scripts/ecommerce.py quote --desktop-folder "新品"
-python3 -B scripts/ecommerce.py cutout --desktop-folder "新品" --expect "$EXPECT" --max-credits "$CAP"
+python3 -B scripts/ecommerce.py quote --input "/path/to/photo.jpg" --with-balance
+python3 -B scripts/ecommerce.py quote --desktop "黑杯" --with-balance
+python3 -B scripts/ecommerce.py quote --desktop-folder "新品" --with-balance
 ```
 
-`$EXPECT` 是该次报价 JSON 的完整 `expect`，`$CAP` 是用户允许的算粒上限。这些是占位符，Agent 应把实际值作为参数传入。不能把报价当成用户授权。若用户已明确授权这批且上限足够，核对报价后直接做。
+把张数、范围、拟用接口、单价、预计总算粒和 `pricing.summary` 发给用户，等待本次明确确认。比如“新品 60 张，重复 10 张，可本地处理 10 张。其余 40 张交给佐糖普通抠图，每张 0.5 算粒，预计 20 算粒，折合 ¥1.58。余额足够，需另付 ¥0.00。确认后执行。”
+
+- `pricing.reference_cost_cny` 按公开永久包折算，`pricing.additional_cash_cny` 是考虑余额后估计的新增现金。两者不要相加。后者为空时不能报零。无凭据、余额不足、查询失败或有待核账的任务时不发可用确认码。
+- 有足额余额时 `expect` 是本次报价的一次性确认码，由 Agent 保管。它不能代替用户确认。收到确认后使用原始清单，把原值传入 `$EXPECT`，用户确认的算粒上限传入 `$CAP`。`--confirmed` 表示已取得用户对该笔报价的同意。不得把后续收费默认算进来。
+- 报价绑定账户、计划、输入、报价依据和金额。提交前再次校验余额，同一确认码只能用于一次收费执行。即使上次未扣成功，也先复核已有回执，再为剩余工作重新报价。
+- 只改尺寸、复用底稿等零算粒任务可直接使用 `--max-credits 0`。即使用户给过长期预算，也不能跳过新收费的逐次报价。
+
+```sh
+python3 -B scripts/ecommerce.py cutout --desktop "黑杯" --expect "$EXPECT" --max-credits "$CAP" --confirmed
+python3 -B scripts/ecommerce.py cutout --desktop-folder "新品" --expect "$EXPECT" --max-credits "$CAP" --confirmed
+python3 -B scripts/ecommerce.py cutout --input "/path/to/master.png" --max-credits 0 --sizes 1600 --jpg
+```
 
 | 输入或选项 | 含义 |
 | --- | --- |
@@ -65,13 +70,13 @@ python3 -B scripts/ecommerce.py cutout --desktop-folder "新品" --expect "$EXPE
 
 ```sh
 python3 -B scripts/artwork.py estimate --total 4000 --skipped 800
-python3 -B scripts/artwork.py plan --work "$WORK" --input "$PHOTO" --route correct
+python3 -B scripts/artwork.py plan --work "$WORK" --input "$PHOTO" --route correct --with-balance
 python3 -B scripts/artwork.py status --work "$WORK" --plan "$PLAN"
-python3 -B scripts/artwork.py run --work "$WORK" --plan "$PLAN" --max-credits "$CAP"
+python3 -B scripts/artwork.py run --work "$WORK" --plan "$PLAN" --max-credits "$CAP" --expect "$EXPECT" --confirmed
 python3 -B scripts/artwork.py render --work "$WORK" --plan "$PLAN" --out "$OUT" --sizes 1088,1600 --proof --contact
 ```
 
-`plan` 和 `status` 只读本机资料并保存必要的计划信息。`run` 会消耗算粒。`render` 只对合适的透明底稿排版，其余结果按接口单独检查。`plan --csv` 接受表头 `source,route,sku,slot,mask`，文件路径相对 CSV。`run` 和 `resume` 支持 `--workers 1` 到 `4`，默认 1，第一张先单独结算。并发时一组里已发出的请求仍可能完成。
+`plan --with-balance` 在本机准备计划并只读查余额，`status` 查看本地回执。先展示报价，等用户明确接受后才能运行 `run`。每次补做或改用其他接口都要为新增的费用重报。`render` 只对合适的透明底稿排版，其余结果按接口单独检查。`plan --csv` 接受表头 `source,route,sku,slot,mask`，文件路径相对 CSV。`run` 和 `resume` 支持 `--workers 1` 到 `4`，默认 1，第一张先单独结算。并发时一组里已发出的请求仍可能完成。
 
 ## 离线回归
 

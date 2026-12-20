@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
+from pricing import money, PRICE_DATE
 from runtime import inspect, child_env, relative, node_path
 from picwish_api import Client, Issue, api_key, decimal_text, form_data, points
 
@@ -55,7 +57,6 @@ ROUTES = {
     ),
 }
 MIB = 1024 * 1024
-PRICE_DATE = "2026-12-20"
 
 
 def sha(data):
@@ -336,6 +337,7 @@ def estimate(total, skipped=0, direct=0, redo=0, balance=None):
         "all_correction_after_skips": credits(6 * (total - skipped)),
         "price_date": PRICE_DATE,
     }
+    d["pricing"] = money(d["estimate"], balance)
     if balance is not None:
         delta = points(balance) - Decimal(half) / 2
         d.update(
@@ -447,6 +449,7 @@ def quote_rows(records, work):
         "new_credits_by_route": {k: credits(v) for k, v in by_route.items()},
         "over_10MB": sum(e["request"]["input"]["bytes"] > 10000000 for e in jobs.values()),
         "price_date": PRICE_DATE,
+        "pricing": money(credits(sum(by_route.values()))),
         "network": False,
         "unsettled_plan": hold_code(work),
     }
@@ -552,7 +555,85 @@ def reconcile(work, plan, code, current, log):
     hold.unlink()
 
 
-def execute(work, code, *, cap=None, workers=1, make_client=None):
+def present_quote(work, q, *, with_balance=False, scope=None, make_client=None):
+    """Issue a private, one-use quote only after a read-only account check."""
+    q = dict(q)
+    amount = points(q["new_credits"])
+    q.update(images_sent=0, confirmation_required=bool(amount), pricing=money(amount))
+    if q["unsettled_plan"] or set(q["phases"]) - {"local", "saved", "new"}:
+        q.update(needs_recovery=True, next="先恢复和核对原任务，未发新任务。")
+        return q
+    if not amount:
+        return q
+    if not with_balance:
+        q.update(next="离线估算。实际处理前先用 --with-balance 核实补款金额并向用户报价。")
+        return q
+    try:
+        if not make_client:
+            from credentials import configured
+
+            auth = configured()
+            if not auth["key_configured"]:
+                return {**q, **auth}
+        client = (make_client or (lambda: Client(api_key())))()
+        q["network"] = True
+        funds = points(client.balance()["total"])
+    except Issue as exc:
+        return {**q, "balance_error": str(exc), "next": "无法查余额。先核实账户，再报价。未上传或扣费。"}
+    q["pricing"] = money(amount, funds)
+    if funds < amount:
+        q.update(
+            insufficient_balance=True, next="余额不足。仅提供补款估计，未购买。调整范围或补足后重新报价。"
+        )
+        return q
+    record = {
+        "version": 1,
+        "plan": q["plan"],
+        "scope": scope,
+        "amount": decimal_text(amount),
+        "pricing": q["pricing"],
+        "account_ref": client.account_ref,
+        "created": now(),
+        "nonce": secrets.token_hex(16),
+    }
+    token = digest(record)
+    save(work / "quotes" / (token + ".json"), record)
+    q.update(
+        expect=token, next="先报本次张数、操作、算粒、折合人民币和需另付金额。等用户明确确认后再执行。"
+    )
+    return q
+
+
+def accept_quote(work, code, amount, client, expect, confirmed, scope):
+    if not confirmed or not re.fullmatch("[a-f0-9]{64}", expect or ""):
+        raise Issue("本次扣算粒前必须先报价，取得用户确认后才可使用本次确认码。")
+    receipt_path = work / "quotes" / (expect + ".json")
+    if not receipt_path.is_file() or receipt_path.is_symlink():
+        raise Issue("未找到对应报价，请重新报价。")
+    ticket = json.loads(read_small(receipt_path, 32768))
+    if (
+        digest(ticket) != expect
+        or ticket["version"] != 1
+        or ticket["plan"] != code
+        or ticket["scope"] != scope
+        or points(ticket["amount"]) != amount
+        or ticket["pricing"] != money(amount, ticket["pricing"]["available_credits"])
+    ):
+        raise Issue("清单、内容、操作或报价已变化，请重新报价并确认。")
+    match_account(client, ticket)
+    used = receipt_path.with_suffix(".used")
+    try:
+        with used.open("xb") as f:
+            f.write(now().encode("ascii"))
+            f.flush()
+            os.fsync(f.fileno())
+    except FileExistsError:
+        raise Issue("本次报价已用过，不能再次扣算粒。请重新报价。") from None
+
+
+def execute(
+    work, code, *, cap=None, workers=1, make_client=None, expect=None, confirmed=False, scope=None
+):
     """No cap means GET-only recovery. One chargeable operation per new job."""
     plan = load_plan(work, code)
     jobs = plan["jobs"]
@@ -588,7 +669,14 @@ def execute(work, code, *, cap=None, workers=1, make_client=None):
         report.update(network=False, states=states, finished=now())
         return report
 
+    if paying and not (confirmed and expect):
+        raise Issue("每次扣算粒必须先报价并取得本次确认。")
     client = (make_client or (lambda: Client(api_key())))()
+    if paying:
+        if amount != Decimal(quoted) / 2:
+            raise Issue("待收费项目已变化，请按剩余清单重新报价。")
+        accept_quote(work, code, amount, client, expect, confirmed, scope)
+        report["pricing"] = money(amount)
     if retry_hold:
         match_account(client, json.loads(hold.read_bytes()))
     log = work / "runs" / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ-") + code + ".json")
@@ -611,6 +699,7 @@ def execute(work, code, *, cap=None, workers=1, make_client=None):
         if paying:
             before = points(client.balance()["total"])
             report["before"] = decimal_text(before)
+            report["pricing"] = money(amount, before)
             if before < amount:
                 raise Issue("Insufficient credits for this plan. No new submissions.")
         pos = 0
@@ -716,7 +805,7 @@ def parser():
         calc.add_argument("--" + field, type=int, default=0)
     calc.add_argument("--balance")
     for action, desc in [
-        ("plan", "Quote inputs offline."),
+        ("plan", "Quote inputs. Optional account check, no image uploads."),
         ("run", "Submit a specific quoted plan."),
         ("resume", "Recover existing task IDs only."),
         ("status", "Inspect local receipts."),
@@ -732,12 +821,24 @@ def parser():
             src.add_argument("--csv", type=Path)
             p.add_argument("--route", choices=sorted(ROUTES))
             p.add_argument("--mask", type=Path)
+            p.add_argument(
+                "--with-balance",
+                action="store_true",
+                help="Check available credits and prepare a one-use quote.",
+            )
         else:
             p.add_argument("--plan", required=True, help="Full digest from plan.")
         if action in ("run", "resume"):
             p.add_argument("--workers", type=int, choices=range(1, 5), default=1)
         if action == "run":
             p.add_argument("--max-credits", required=True, type=points)
+            p.add_argument("--expect", required=True)
+            p.add_argument(
+                "--confirmed",
+                action="store_true",
+                required=True,
+                help="Only after the user has accepted this specific quote.",
+            )
         if action == "render":
             p.add_argument("--out", required=True, type=Path)
             p.add_argument("--sizes", default="1088")
@@ -757,14 +858,19 @@ def main():
     work = args.work.resolve()
     with exclusive(work):
         if args.action == "plan":
-            show(make_plan(args, work))
+            show(present_quote(work, make_plan(args, work), with_balance=args.with_balance))
         elif args.action == "status":
             show({"states": scan(work, load_plan(work, args.plan)), "unsettled_plan": hold_code(work)})
         elif args.action == "render":
             return render_plan(args, work)
         else:
             result = execute(
-                work, args.plan, cap=getattr(args, "max_credits", None), workers=args.workers
+                work,
+                args.plan,
+                cap=getattr(args, "max_credits", None),
+                workers=args.workers,
+                expect=getattr(args, "expect", None),
+                confirmed=getattr(args, "confirmed", False),
             )
             states = list(result.pop("states").values())
             result["counts"] = {s: states.count(s) for s in sorted(set(states))}

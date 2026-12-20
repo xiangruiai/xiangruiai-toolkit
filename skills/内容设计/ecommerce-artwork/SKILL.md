@@ -1,6 +1,6 @@
 ---
 name: ecommerce-artwork
-description: 电商美工。处理“抠图”“去背景”“换白底”“抠桌面上的杯子”“这批商品图做成主图”等指令。支持当前图片、桌面文件和文件夹批量抠图，生成纯白主图和透明 PNG，复用已核对的底稿，估算算粒，配置或检查佐糖 API Key。也可按明确要求做智能切边、商品精修或局部修边。适合需要保留实物印花、流苏、挂绳和标签的照片。
+description: 电商美工。处理“抠图”“去背景”“换白底”“抠桌面上的杯子”“这批商品图做成主图”等指令。支持当前图片、桌面文件和文件夹批量抠图，生成纯白主图和透明 PNG，复用已核对的底稿，按算粒和人民币报价，配置或检查佐糖 API Key。也可按明确要求做智能切边、商品精修或局部修边。适合需要保留实物印花、流苏、挂绳和标签的照片。
 license: MIT
 ---
 
@@ -13,7 +13,7 @@ license: MIT
 - 安装这个技能时执行 `python3 -B scripts/ecommerce.py setup`。如果 [安装器](README.md) 已完成这一步，直接读结果。依赖或宿主有问题见[操作手册](references/commands.md)。
 - 若 `key_configured=false`，安装完成的同一条回复就提醒用户。可以说“电商美工装好了。在线抠图会把指定的图片交给佐糖，普通抠图预计每张 0.5 算粒。请在本机隐藏输入框里粘贴你有权使用的 [API Key](https://picwish.cn/my-account?subRoute=api-key)，验证只查余额。”用户要求配置时执行 `python3 -B scripts/ecommerce.py auth --gui`。已配置就复用，别重复索取。取消时保留已安装状态。
 - 宿主有秘密输入功能时可绑定 `PICWISH_API_KEY`。密钥不经普通对话、工单、源码、脚本参数或日志。用户已给出密钥时不要复述，有安全途径就用，缺少安全途径时打开本机隐藏输入框。只在明确要求换号时用 `auth --gui --replace`。
-- 用户明确授权以后指定单张商品图可直接普通抠图，每张最多 0.5 算粒时，配好密钥后执行 `python3 -B scripts/ecommerce.py policy --allow-single`。`doctor` 返回 `single_authorized=true` 才说明本机已记住。未明确授权时不要设置。要求取消或恢复逐次报价时执行 `python3 -B scripts/ecommerce.py policy --require-quote`。更低的临时预算始终优先。
+- **每次扣算粒前先报价，等用户明确确认。** 包括单图、小样、批量、返工、精修，以及用预付或赠送算粒的任务。之前的授权、这次给出的最高预算或密钥都不能代替看过本次报价后的确认。
 - 安装、验证和询价都不提交图片。给了密钥不能据此处理没有指定的其他照片。用户只需本地处理或复用时跳过密钥步骤。
 
 ## 听懂用户说的图
@@ -32,18 +32,27 @@ license: MIT
 
 默认抠物品，原比例居中，主体长边约占 90%，出 1088 和 1600 两种白底及透明 PNG，保留原尺寸透明稿和灰底校样。需要 JPG 加 `--jpg`，只要某个尺寸用 `--sizes 1600`，抠人像用 `--person`。指定 `--out` 为新目录。桌面图默认放在原图旁边，聊天附件用当前任务的持久交付目录。
 
-1. 用户只需要白底而原图已合格时直接复用。如果输入是此前导出的白底图，先在同批“原尺寸透明”中找对应底稿，核对后在本地转尺寸。用户明确让你抠一张指定商品图，直接用 `cutout`。已保存单图授权时省略费用参数，脚本核对账户并限制在 0.5 算粒。仅明确授权本次时才传本次上限。已明确本地、免费或有更低上限时遵守用户限制。只给出本地底稿用 `--max-credits 0`。上传或费用范围不明确时先报价并只问缺的内容。
-2. 多图、文件夹先 `quote`。核对 `items`、`duplicate_rows`、`excluded`、`phases` 和 `new_credits`。授权已覆盖这批、报价在上限内就直接使用返回的完整 `expect` 和本次实际预算执行。仍有新费用且没有批量费用授权时给出张数、去重数和预估总算粒，等用户决定。不要分拆绕开预算。
-3. 如果整批报价为 0 且用户已要求处理，直接用 `--max-credits 0` 执行。用户只问预算时停在报价。调用时保持同一个工作目录和相同输入。只抠一次，本地换尺寸。不要自动叠加描边、智能切边、商品精修或生成背景。用户另行要求并授权其他操作时，核对[接口与计费](references/picwish.md)，按[进阶操作](references/commands.md#进阶操作)执行。
+1. 已合格且只要白底就直接复用。若是之前导出的白底图，核对同批原尺寸透明底稿。用 `quote --with-balance` 先在本机去重检查，若需扣算粒只向佐糖查余额，不上传图片。用户要求完全离线时省略 `--with-balance`，另付金额未知要说明。用户只问报价时到此为止。
+2. `new_credits=0` 且用户要求处理时直接用 `cutout --max-credits 0`。有待核账、排除项或未下载任务时先检查状态。使用普通物品抠图，保留同一底稿本地换尺寸。不要自动叠加描边、智能切边、精修或生成背景。
+3. 有新费用时，先报所选图片、张数、去重和复用数、拟交给佐糖的操作与单价、`new_credits` 总算粒、`pricing.reference_cost_cny` 折合人民币、`pricing.additional_cash_cny` 需另付金额。参照 `pricing.summary`。余额不足时报缺口和可购买永久包的估计，查不到时报待查，禁止自动充值。不要把参考成本说成已付款。
+4. 报价后停下等用户明确确认本次清单和价格。只有用户确认后，Agent 才把本次完整 `expect` 作为 `--expect`，并传 `--confirmed` 和确认的算粒上限。用户只需说“确认”即可，无需手抄代码。已用过、换账号、改清单或费用变化时重新报价。批量确认只覆盖该批列出的操作，漏项、返工等新增收费需再次报价。不能拆单绕过限制。
+
+单图或文件夹先报价。例如以下两条按实际输入选一条。
 
 ```sh
-python3 -B scripts/ecommerce.py cutout --desktop "黑杯"
-python3 -B scripts/ecommerce.py quote --desktop-folder "新品"
-python3 -B scripts/ecommerce.py cutout --desktop-folder "新品" --expect "$EXPECT" --max-credits "$CAP"
+python3 -B scripts/ecommerce.py quote --desktop "黑杯" --with-balance
+python3 -B scripts/ecommerce.py quote --desktop-folder "新品" --with-balance
+```
+
+收到本次报价的确认后再执行对应命令。保持原工作目录和输入。其他收费操作也必须按[进阶操作](references/commands.md#进阶操作)单独报价并等确认，详见[接口与计费](references/picwish.md)。
+
+```sh
+python3 -B scripts/ecommerce.py cutout --desktop "黑杯" --expect "$EXPECT" --max-credits "$CAP" --confirmed
+python3 -B scripts/ecommerce.py cutout --desktop-folder "新品" --expect "$EXPECT" --max-credits "$CAP" --confirmed
 ```
 
 ## 检查和交付
 
 - 打开原片、白底和灰底。单图看原尺寸边缘，批量看各页预览，逐张检查带星号和 `待复核.csv` 中的图。保留商标、格纹、文字与本来存在的孔隙。尤其看流苏是否漏掉、手指或沙发边是否残留。按[修边说明](references/quality.md)修复能核实的问题。复核通过的同图透明稿可用 `remember` 绑定原图，下次改名也能复用。
-- 单图直接展示 `results.first.white`，附透明图和结果文件夹。批量给首张预览、文件夹、处理清单、待复核项。说清实际处理、复用和扣点，放大稿注明原尺寸。`ready_for_review` 表示文件已生成，仍需目检。`partial` 列出漏项，不能说全部成功。
+- 单图直接展示 `results.first.white`，附透明图和结果文件夹。批量给首张预览、文件夹、处理清单、待复核项。说清实际处理、复用、扣点和人民币折合金额，放大稿注明原尺寸。`ready_for_review` 表示文件已生成，仍需目检。`partial` 列出漏项，不能说全部成功。
 - 有 `billing_hold` 或 `needs_recovery` 时保持原目录，按[恢复说明](references/commands.md)查原任务。有疑问的扣点报待核，不要重复提交。不要把暂存目录、账号回执或下载签名交给用户的客户。
