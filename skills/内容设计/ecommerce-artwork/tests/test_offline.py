@@ -20,6 +20,7 @@ sys.path.insert(0, str(K / "scripts"))
 import artwork as art  # noqa: E402
 import picwish_api as api  # noqa: E402
 import inventory  # noqa: E402
+import scarf  # noqa: E402
 
 os.environ.pop("PICWISH_API_KEY", None)
 
@@ -72,6 +73,28 @@ class Offline:
         if self.fail == "download":
             raise art.Issue("Download interrupted.")
         return self.img
+
+
+class TestRuntimePaths(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "macOS /var symlink regression")
+    def test_relative_resolves_private_var_alias(self):
+        source = Path("/private/var/folders/example/source.png")
+        work = Path("/var/folders/example/work")
+        self.assertEqual(art.relative(source, work), "../source.png")
+
+
+class TestScarfGeometry(unittest.TestCase):
+    def test_ocr_rotation_coordinates(self):
+        line = {"x": 0.1, "y": 0.2, "width": 0.2, "height": 0.1, "text": "WOOL"}
+        points, mapped = scarf._boxes_for_rotation([line], 0, 100, 200, 2, (10, 20))
+        self.assertEqual(mapped[0]["box"], (20, 160, 40, 180))
+        self.assertEqual(len(points), 4)
+        for rotation in (90, 180, 270):
+            points, mapped = scarf._boxes_for_rotation([line], rotation, 100, 200, 2, (10, 20))
+            self.assertEqual(len(points), 4)
+            x0, y0, x1, y1 = mapped[0]["box"]
+            self.assertTrue(10 <= x0 < x1 <= 110)
+            self.assertTrue(20 <= y0 < y1 <= 220)
 
 
 class TestArt(unittest.TestCase):

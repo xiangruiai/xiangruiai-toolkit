@@ -61,10 +61,12 @@ def desktop():
 
 
 def relative(path, root):
+    source = Path(path).resolve()
+    base = Path(root).resolve()
     try:
-        return os.path.relpath(path, root)
+        return os.path.relpath(source, base)
     except ValueError:  # Different drive letters on Windows.
-        return str(path.resolve())
+        return str(source)
 
 
 def node_path():

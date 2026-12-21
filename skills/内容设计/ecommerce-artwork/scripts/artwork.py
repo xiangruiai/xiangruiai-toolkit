@@ -301,7 +301,12 @@ def process(client, work, job, paths, allow_new=False, stop=None):
     ):
         outputs.append(("mask", "mask"))
     for label, field in outputs:
-        raw = client.result_bytes(result.get(field))
+        # 佐糖 clothes 接口实际返回 class_masks={acc,clothes,dress,tops}，需取 clothes 子键
+        value = result.get(field)
+        if job["route"] == "clothes":
+            masks = result.get("class_masks") or {}
+            value = masks.get("clothes") or masks.get("dress") or masks.get("tops") or masks.get("acc")
+        raw = client.result_bytes(value)
         info = probe(raw, output=True)
         target = root / (label + "." + info["ext"])
         if (label in data.get("files", {}) and data["files"][label] != info) or (

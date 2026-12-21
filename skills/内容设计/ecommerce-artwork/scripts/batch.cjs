@@ -41,9 +41,9 @@ async function main(args){
   let count=0, skipped=0, flagged=0, page=1, previews=[]
   for(const [key,item] of Object.entries(args.jobs)){
     if(!/^[a-f0-9]{64}$/.test(key)) throw Error('Invalid job identifier.')
-    const number=++count, dest=friendly?out:path.join(out,key), risks=[]
+    const number=++count, dest=friendly?out:path.join(out,key), risks=[...(item.risks||[])]
     let thumb=null,reason='',master='',alpha='',upscaled=false
-    if(!item.source)reason=item.state==='saved'?'单独查看该接口结果':'等待处理或核账'
+    if(!item.source)reason=item.reason||(item.state==='saved'?'单独查看该接口结果':'等待处理或核账')
     else {
       const data=fs.readFileSync(item.source)
       if(hash(data)!==item.sha256) throw Error('Input changed during rendering.')

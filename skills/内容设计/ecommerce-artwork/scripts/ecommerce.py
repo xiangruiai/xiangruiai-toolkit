@@ -252,7 +252,57 @@ def remember(args, work):
     return {"reviewed": entry, "network": False, "new_credits": "0"}
 
 
-def prepare(p, work, args):
+def scarf_classify(p, work, args):
+    if args.person or args.no_scarf_auto and not args.scarf:
+        return {"matched": False, "available": False}
+    try:
+        import scarf
+
+        requirements = scarf.dependencies()
+        if not requirements["pixel_ready"] or not requirements["vision_ready"]:
+            if args.scarf:
+                raise Issue("围巾模式需要 macOS Vision、Pillow、NumPy 和 SciPy；依赖未齐，未自动出图。")
+            return {"matched": False, "available": False, "scarf_dependencies": requirements}
+        result = scarf.classify(p, work)
+    except (ImportError, OSError, ValueError, subprocess.SubprocessError):
+        if args.scarf:
+            raise Issue("围巾识别不可用，已停止自动处理。请先检查本地依赖。")
+        return {"matched": False, "available": False}
+    if args.scarf and not result.get("available"):
+        raise Issue("系统 Vision 未能识别这张图，围巾模式已停止，未静默出图。")
+    result["matched"] = bool(args.scarf or result["matched"])
+    return result
+
+
+def scarf_local_master(p, work, digest, accessory_mask=None):
+    import scarf
+
+    if accessory_mask:
+        digest = art.digest([digest, art.sha(art.read_small(accessory_mask, 50000000))])
+    root = work / "scarf" / "masters"
+    scarf.ensure(root)
+    output = root / (digest + ".png")
+    report_path = root / (digest + ".json")
+    if output.exists() and report_path.exists():
+        saved = json.loads(report_path.read_bytes())
+        if (
+            saved.get("status") == "ready_for_review"
+            and saved.get("scarf_version") == scarf.SCARF_VERSION
+            and art.sha(art.read_small(output, 50000000)) == saved.get("output_sha256")
+        ):
+            return output, saved
+    try:
+        result = scarf.process(p, output, report_path, work, accessory_mask)
+    except ValueError as exc:
+        raise Issue(str(exc)) from exc
+    if result.get("status") != "ready_for_review":
+        raise Issue("围巾主体或配件边界不能安全自动分离，已列入复核，未静默出图。")
+    result["output_sha256"] = art.sha(art.read_small(output, 50000000))
+    art.save(report_path, result)
+    return output, result
+
+
+def prepare(p, work, args, use_scarf=False, scarf_mask=None):
     raw = art.read_small(p, 50000000)
     digest = art.sha(raw)
     if not args.person:
@@ -272,17 +322,23 @@ def prepare(p, work, args):
             4, meta["width"] * meta["height"] * 0.003
         ):
             raise Issue("仅有少量透明像素，不能判定已抠图。请检查原图。")
+        if use_scarf:
+            master, _ = scarf_local_master(p, work, art.sha(art.read_small(p, 50000000)), scarf_mask)
+            return master, "local", digest, 0, "scarf-alpha"
         return p, "local", digest, 0, "alpha"
     if meta["low"] != 255:
         raise Issue("透明度不明确，请检查现有底稿。")
     if max(meta["width"], meta["height"]) > 4096 or len(raw) > 10000000:
         raise Issue("超过简易入口的 4096 像素或 10 MB 限制，请另存工作副本。")
+    if use_scarf and meta["borderWhite"]:
+        master, _ = scarf_local_master(p, work, digest, scarf_mask)
+        return master, "local", digest, 0, "scarf-white"
     return (
         p,
         ("person" if args.person else "cutout"),
         digest,
         0,
-        ("white-check" if meta["borderWhite"] else "photo"),
+        ("scarf-photo" if use_scarf else "white-check" if meta["borderWhite"] else "photo"),
     )
 
 
@@ -294,13 +350,27 @@ def stage(args, work, files, scope, excluded):
             excluded.append({"name": label, "reason": "请另存为单帧 JPG、PNG 或 WebP"})
             continue
         try:
-            item, route, sha, angle, kind = prepare(p, work, args)
+            scarf_info = scarf_classify(p, work, args)
+            item, route, sha, angle, kind = prepare(
+                p, work, args, scarf_info["matched"], args.scarf_mask
+            )
         except (Issue, OSError) as exc:
             excluded.append(
                 {"name": label, "reason": str(exc) if isinstance(exc, Issue) else "文件不可读"}
             )
             continue
-        sources.append({"path": str(p), "name": label, "sha": sha, "angle": angle, "kind": kind})
+        sources.append(
+            {
+                "path": str(p),
+                "name": label,
+                "sha": sha,
+                "angle": angle,
+                "kind": kind,
+                "scarf": scarf_info["matched"],
+                "scarf_done": kind in {"scarf-white", "scarf-alpha"},
+                "scarf_classification": scarf_info,
+            }
+        )
         records.append((item, route, None, "", ""))
     if not records:
         raise Choice("所选图片均需要检查，未上传。", excluded[:16])
@@ -312,6 +382,8 @@ def stage(args, work, files, scope, excluded):
     q.update(
         input_digest=check,
         by_kind=kinds,
+        scarf_images=sum(bool(s["scarf"]) for s in sources),
+        scarf_local=sum(s["kind"] in {"scarf-white", "scarf-alpha"} for s in sources),
         excluded=len(excluded),
         examples=excluded[:8],
         notice=LIMIT,
@@ -323,8 +395,35 @@ def stage(args, work, files, scope, excluded):
 def render(work, q, sources, excluded, args, out):
     rows, items = art.render_inputs(work, q["plan"])
     labels, names = [], set()
+    scarf_reports = []
     for row, source in zip(rows, sources):
         item = items[row["key"]]
+        if source.get("scarf"):
+            report = None
+            if not source.get("scarf_done") and item.get("source"):
+                old_source = Path(item["source"])
+                try:
+                    master, report = scarf_local_master(
+                        old_source, work, item["sha256"], args.scarf_mask
+                    )
+                except Issue:
+                    item.update(
+                        source=None,
+                        state="scarf-review",
+                        reason="围巾主体或配件边界需人工复核，未自动出图",
+                    )
+                    report = {"status": "needs_review", "name": source["name"]}
+                else:
+                    item["source"] = str(master)
+                    item["sha256"] = report["output_sha256"]
+            elif source.get("scarf_done"):
+                report_path = work / "scarf" / "masters" / (Path(item["source"]).stem + ".json")
+                if report_path.exists():
+                    report = json.loads(report_path.read_bytes())
+            item["scarf"] = True
+            item["risks"] = ["围巾模式：复核唯一主体、配件清除和空白标签"]
+            if report:
+                scarf_reports.append({"name": source["name"], **report})
         if "label" not in item:
             base = clean_stem(Path(source["name"]).stem)
             name = base
@@ -358,12 +457,17 @@ def render(work, q, sources, excluded, args, out):
     )
     if result.returncode not in (0, 1) or not result.stdout.strip():
         raise Issue("本地合成未完成。原任务和已下载结果保留。检查目标目录和磁盘空间，勿重复提交。")
-    return json.loads(result.stdout)
+    rendered = json.loads(result.stdout)
+    if scarf_reports:
+        rendered["scarf"] = scarf_reports
+    return rendered
 
 
 def workflow(args, work, make_client=None):
     check_options(args)
     files, scope, excluded = gather(args, work)
+    if args.scarf_mask and (not args.scarf or len(files) != 1):
+        raise Issue("配件移除蒙版只用于明确指定的一张围巾图，并需加 --scarf。")
     if args.angle is not None and len(files) > 1:
         raise Issue("角度只用于单张，批量图片需逐张判断。")
     q, sources, excluded = stage(args, work, files, scope, excluded)
@@ -485,6 +589,9 @@ def parser():
         source.add_argument("--desktop-folder", metavar="NAME")
         cmd.add_argument("--recursive", action="store_true")
         cmd.add_argument("--person", action="store_true")
+        cmd.add_argument("--scarf", action="store_true", help="Force scarf/towel subject and label-text mode")
+        cmd.add_argument("--scarf-mask", type=Path, help="Reviewed same-size white accessory-removal mask")
+        cmd.add_argument("--no-scarf-auto", action="store_true", help="Disable local scarf/towel auto-routing")
         cmd.add_argument("--sizes", default="1088,1600")
         cmd.add_argument("--angle", type=float)
         cmd.add_argument("--jpg", action="store_true")
@@ -528,9 +635,15 @@ def run(args):
             "new_credits": "0",
             "notice": LIMIT,
             "quote_required_before_charge": True,
-            "skill_version": "1.1.0",
+            "skill_version": "1.2.0",
             "verified": False,
         }
+        try:
+            import scarf
+
+            result["scarf_mode"] = scarf.dependencies()
+        except ImportError:
+            result["scarf_mode"] = {"pixel_ready": False, "vision_ready": False}
         if not args.skip_key_check:
             result.update(configured())
             if args.verify and result["key_configured"]:

@@ -17,6 +17,7 @@ from test_offline import K, W, Offline, art
 import credentials
 import ecommerce as ec
 import runtime
+import scarf
 
 
 class UserWorkflow(unittest.TestCase):
@@ -35,6 +36,22 @@ class UserWorkflow(unittest.TestCase):
         self.fake = Offline((self.samples / "alpha.png").read_bytes())
         self.fake.account_ref = "demo-account"
         for guard in (
+            patch.object(
+                scarf,
+                "dependencies",
+                return_value={"pixel_ready": True, "vision_ready": True, "missing": []},
+            ),
+            patch.object(
+                scarf,
+                "classify",
+                return_value={
+                    "matched": False,
+                    "available": True,
+                    "scarf_confidence": 0,
+                    "textile_confidence": 0,
+                    "eyeglasses_confidence": 0,
+                },
+            ),
             patch.object(ec, "desktop", return_value=self.desk),
             patch.object(ec, "home", return_value=self.sandbox / "account"),
             patch.object(
@@ -59,6 +76,22 @@ class UserWorkflow(unittest.TestCase):
     def call(self, *argv):
         with art.exclusive(self.work):
             return ec.workflow(self.args(*argv), self.work, make_client=lambda: self.fake)
+
+    def test_scarf_dependency_and_vision_guards(self):
+        source = self.photo("围巾.png")
+        unavailable = {"pixel_ready": False, "vision_ready": True, "missing": ["PIL"]}
+        with patch.object(scarf, "dependencies", return_value=unavailable):
+            with patch.object(scarf, "classify") as classify:
+                quote = self.call("quote", "--input", source)
+                self.assertEqual(quote["scarf_images"], 0)
+                classify.assert_not_called()
+            with self.assertRaises(ec.Choice) as caught:
+                self.call("quote", "--input", source, "--scarf")
+            self.assertIn("依赖未齐", str(caught.exception.choices))
+        with patch.object(scarf, "classify", return_value={"matched": False, "available": False}):
+            with self.assertRaises(ec.Choice) as caught:
+                self.call("quote", "--input", source, "--scarf")
+            self.assertIn("Vision", str(caught.exception.choices))
 
     def test_installer_uses_exact_manifest_and_preserves_a_modified_copy(self):
         package = runpy.run_path(str(K / "install.py"))

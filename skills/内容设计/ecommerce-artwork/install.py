@@ -38,6 +38,8 @@ FILES = [
     "scripts/pricing.py",
     "scripts/retouch.cjs",
     "scripts/runtime.py",
+    "scripts/scarf.py",
+    "scripts/scarf_vision.swift",
     "tests/fixtures.cjs",
     "tests/test_offline.py",
     "tests/test_workflow.py",

@@ -45,6 +45,9 @@ python3 -B scripts/ecommerce.py cutout --input "/path/to/master.png" --max-credi
 | `--desktop` | 桌面单张图片名，可以省略唯一匹配的扩展名。没有准确匹配时根据 `choices` 澄清 |
 | `--folder`、`--desktop-folder` | 选一个具体的商品目录。`--recursive` 才包含子目录，跳过隐藏项、链接和识别出的历史结果目录 |
 | `--person` | 用户明确需要人像时才选。物品默认 `object` |
+| `--scarf` | 强制围巾/毛巾主体分离与缝制标签去字；依赖或识别不可用就停止，不静默出图 |
+| `--scarf-mask` | 仅配合单图 `--scarf` 使用已人工核对的同尺寸配件移除蒙版 |
+| `--no-scarf-auto` | 关闭围巾/毛巾自动路由，维持普通物品流程 |
 | `--max-credits 0` | 只接受无需新上传的任务。有新收费项就停在报价，不会自动拆单 |
 | `--out`、`--sizes`、`--jpg` | 新建输出目录，不能在批量输入目录内。尺寸如 `1088,1600`，最多 8 个，范围 256 到 4096。`--jpg` 在 PNG 外补白底 JPG |
 | `--angle` | 只用于一张已目测的图，单位为度，正值顺时针。只改变本地排版 |
@@ -55,6 +58,20 @@ python3 -B scripts/ecommerce.py cutout --input "/path/to/master.png" --max-credi
 **看懂报价**　`items` 是纳入计划的行数，`excluded` 是排除数，`unique_jobs` 是去重后的任务数。`phases.local` 表示本地处理，`saved` 表示已下载，`new` 表示需要新提交。相同内容和操作只创建一次任务，重复文件在清单里保留各自的对应关系。`new_credits` 只计算新任务。输入、处理方式或缓存变化都可能改变确认码，需要重新核对。
 
 **看懂结果**　`results.first.white`、`alpha`、`master` 分别指首张白底、透明图和原尺寸透明稿。`results.directory` 为输出目录。`results.framed` 是已排版的独立图数。批量每 25 张出一页预览。`charged` 为本次核对后的算粒，`null` 表示不能确定。若多人共用同一 API 账户，同时扣费可能导致差额无法核对。预算检查使用已知单价，无法替服务方锁定单价。
+
+## 围巾 / 毛巾本地模式
+
+```sh
+python3 -B scripts/ecommerce.py cutout --input "/path/to/scarf.png" --scarf --max-credits 0 --out "/path/to/new-output"
+python3 -B scripts/ecommerce.py cutout --input "/path/to/scarf.jpg" --scarf --scarf-mask "/path/to/reviewed-mask.png" --max-credits 0 --out "/path/to/another-output"
+python3 -B scripts/scarf.py --doctor --work "/path/to/private-workspace"
+```
+
+- 仅 macOS 提供自动分类和 OCR。像素处理依赖 Pillow、NumPy、SciPy，编译系统 Vision 封装需要 Swift；`doctor` 的 `scarf_mode.pixel_ready` 与 `vision_ready` 可分别检查。缺依赖不会影响普通抠图，明确 `--scarf` 时会停止并说明原因。
+- 白底图通过色差分离主体，透明底稿沿用有效 alpha。普通照片若需线上抠图，仍先走普通 `cutout` 的报价与确认；本地后处理本身不联网、不扣算粒。
+- 分离的配件和外挂吊牌整体移除；缝制标签只去文字。与主体接触的配件、相近大小的多个主体和未分离眼镜会触发复核。`--scarf-mask` 必须是用户已经核对的同尺寸灰度蒙版，白色区域表示要移除的配件，不能拿它批量套用。
+- OCR 使用 320 像素图块、280 步长、4 倍放大和 0/90/180/270 四个方向。合并图虽能减少调用，但实测会漏小字，因此不采用。识别结果按图块内容、清理后的 alpha 和 Swift 脚本哈希缓存，成品底稿还校验算法版本与输出 SHA256；重复导出不会重新识别。
+- `label_text.ocr_sheets` 是本次使用的识别页数，不代表联网次数或算粒。`status=ready_for_review` 仍需人工看图；`needs_review` 不会生成自动成品。
 
 ## 中断后怎样避免重复扣点
 
