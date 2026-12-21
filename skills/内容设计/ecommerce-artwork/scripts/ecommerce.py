@@ -635,7 +635,7 @@ def run(args):
             "new_credits": "0",
             "notice": LIMIT,
             "quote_required_before_charge": True,
-            "skill_version": "1.2.0",
+            "skill_version": "1.2.1",
             "verified": False,
         }
         try:
@@ -643,7 +643,15 @@ def run(args):
 
             result["scarf_mode"] = scarf.dependencies()
         except ImportError:
-            result["scarf_mode"] = {"pixel_ready": False, "vision_ready": False}
+            result["scarf_mode"] = {
+                "ready": False,
+                "pixel_ready": False,
+                "vision_ready": False,
+                "missing": [],
+                "missing_packages": [],
+                "install_command": None,
+                "next": "围巾/毛巾模块未完整安装，请重新安装本技能；普通抠图不受影响。",
+            }
         if not args.skip_key_check:
             result.update(configured())
             if args.verify and result["key_configured"]:

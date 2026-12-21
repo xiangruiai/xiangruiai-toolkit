@@ -11,7 +11,7 @@ python3 -B scripts/ecommerce.py auth --gui
 python3 -B scripts/ecommerce.py doctor --verify
 ```
 
-- `setup` 检查 Node.js、npm 与 sharp，必要时按锁文件安装本机依赖。`doctor` 只检查。加 `--skip-key-check` 可跳过凭据检查，不能据此声称已绑定账户。首次装依赖需要访问 npm，图片不会上传。
+- `setup` 检查 Node.js、npm 与 sharp，必要时按锁文件安装本机依赖；两者都会自动检查围巾/毛巾模式并返回 `scarf_mode.ready`、缺失包和修复指引，无需额外口令。`doctor` 只检查。加 `--skip-key-check` 可跳过凭据检查，不能据此声称已绑定账户。首次装依赖需要访问 npm，图片不会上传。
 - 只有需要首次绑定时才用 `auth --gui`。它先向佐糖查余额，再写入系统凭据库，最后回读确认。用户决定换号才加 `--replace`。已有宿主秘密变量 `PICWISH_API_KEY` 时优先使用它，在原宿主更新。`doctor --verify` 仅查询余额。不要显示密钥、签名地址或完整服务端返回。
 - macOS 用钥匙串，Windows 用凭据管理器，Linux 桌面用 Secret Service 与 `secret-tool`，弹窗还需 `zenity`。无 GUI 可在交互终端执行 `auth` 隐藏输入，或让宿主管理秘密变量。`auth --stdin` 只接可信秘密管道，禁止把密钥放在命令行、重定向文本或普通聊天里。
 - 运行目录默认是用户数据目录下的 `ecommerce-artwork`，macOS 在 `~/Library/Application Support`，Windows 在 `%LOCALAPPDATA%`，Linux 在 `$XDG_DATA_HOME` 或 `~/.local/share`。托管技能可复用宿主分配的运行目录。设置 `ECOMMERCE_ARTWORK_HOME` 可指定独立的绝对路径。不要放入公开仓库、交付目录或多人共享盘。
@@ -67,7 +67,7 @@ python3 -B scripts/ecommerce.py cutout --input "/path/to/scarf.jpg" --scarf --sc
 python3 -B scripts/scarf.py --doctor --work "/path/to/private-workspace"
 ```
 
-- 仅 macOS 提供自动分类和 OCR。像素处理依赖 Pillow、NumPy、SciPy，编译系统 Vision 封装需要 Swift；`doctor` 的 `scarf_mode.pixel_ready` 与 `vision_ready` 可分别检查。缺依赖不会影响普通抠图，明确 `--scarf` 时会停止并说明原因。
+- 仅 macOS 提供自动分类和 OCR。像素处理依赖 Pillow、NumPy、SciPy，编译系统 Vision 封装需要 Swift；`setup` 和 `doctor` 自动返回 `scarf_mode.pixel_ready` 与 `vision_ready`。`ready=false` 时读取 `next`；`missing_packages` 非空则先取得用户同意，再执行 `install_command` 并重新 `setup` 复检。缺依赖不会影响普通抠图，明确 `--scarf` 时会停止并说明原因。
 - 白底图通过色差分离主体，透明底稿沿用有效 alpha。普通照片若需线上抠图，仍先走普通 `cutout` 的报价与确认；本地后处理本身不联网、不扣算粒。
 - 分离的配件和外挂吊牌整体移除；缝制标签只去文字。与主体接触的配件、相近大小的多个主体和未分离眼镜会触发复核。`--scarf-mask` 必须是用户已经核对的同尺寸灰度蒙版，白色区域表示要移除的配件，不能拿它批量套用。
 - OCR 使用 320 像素图块、280 步长、4 倍放大和 0/90/180/270 四个方向。合并图虽能减少调用，但实测会漏小字，因此不采用。识别结果按图块内容、清理后的 alpha 和 Swift 脚本哈希缓存，成品底稿还校验算法版本与输出 SHA256；重复导出不会重新识别。

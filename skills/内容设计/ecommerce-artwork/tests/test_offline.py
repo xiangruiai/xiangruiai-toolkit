@@ -96,6 +96,20 @@ class TestScarfGeometry(unittest.TestCase):
             self.assertTrue(10 <= x0 < x1 <= 110)
             self.assertTrue(20 <= y0 < y1 <= 220)
 
+    def test_dependency_report_has_automatic_remediation(self):
+        missing = scarf.dependency_report(["PIL", "numpy", "scipy"], True)
+        self.assertFalse(missing["ready"])
+        self.assertEqual(missing["missing_packages"], ["Pillow", "NumPy", "SciPy"])
+        self.assertIn("pip install", missing["install_command"])
+        self.assertIn("复检", missing["next"])
+        no_vision = scarf.dependency_report([], False)
+        self.assertFalse(no_vision["ready"])
+        self.assertIsNone(no_vision["install_command"])
+        self.assertIn("Swift/Vision", no_vision["next"])
+        ready = scarf.dependency_report([], True)
+        self.assertTrue(ready["ready"])
+        self.assertIn("已就绪", ready["next"])
+
 
 class TestArt(unittest.TestCase):
     @classmethod

@@ -11,6 +11,7 @@ license: MIT
 ## 安装与首次使用
 
 - 安装这个技能时执行 `python3 -B scripts/ecommerce.py setup`。如果 [安装器](README.md) 已完成这一步，直接读结果。依赖或宿主有问题见[操作手册](references/commands.md)。
+- `setup` 和 `doctor` 会自动返回 `scarf_mode`，无需用户另外提醒检查围巾依赖。`ready=false` 时在同一条安装回复里说明：有 `missing_packages` 就先征得用户同意，再执行给出的 `install_command` 并重新 `setup` 复检；`vision_ready=false` 时说明需要 macOS 与 Swift/Vision。不要擅自安装系统工具。该可选能力未就绪不影响普通抠图，也不能声称围巾模式已可用。
 - 若 `key_configured=false`，安装完成的同一条回复就提醒用户。可以说“电商美工装好了。在线抠图会把指定的图片交给佐糖，普通抠图预计每张 0.5 算粒。请在本机隐藏输入框里粘贴你有权使用的 [API Key](https://picwish.cn/my-account?subRoute=api-key)，验证只查余额。”用户要求配置时执行 `python3 -B scripts/ecommerce.py auth --gui`。已配置就复用，别重复索取。取消时保留已安装状态。
 - 宿主有秘密输入功能时可绑定 `PICWISH_API_KEY`。密钥不经普通对话、工单、源码、脚本参数或日志。用户已给出密钥时不要复述，有安全途径就用，缺少安全途径时打开本机隐藏输入框。只在明确要求换号时用 `auth --gui --replace`。
 - **每次扣算粒前先报价，等用户明确确认。** 包括单图、小样、批量、返工、精修，以及用预付或赠送算粒的任务。之前的授权、这次给出的最高预算或密钥都不能代替看过本次报价后的确认。

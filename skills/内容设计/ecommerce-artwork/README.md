@@ -6,6 +6,8 @@
 
 > 请从 https://github.com/xiangruiai/xiangruiai-toolkit 只安装 skills/内容设计/ecommerce-artwork 的「电商美工」。完成自检，缺佐糖 API Key 时提醒我并打开本机隐藏输入框，验证只查余额。每次扣算粒前先报算粒、折合人民币和需另付的金额，等我确认再处理。能免费复用的直接做。
 
+安装自检会自动检查围巾/毛巾模式的 Pillow、NumPy、SciPy 和 Swift/Vision，不需要在上述口令后附加依赖检查要求。缺少 Python 依赖时，Agent 会提示并在取得同意后协助安装、复检。
+
 **每次扣算粒前都先报价。** 一张图也一样。Agent 会说明处理哪些图、要扣多少算粒、折合多少人民币、是否需要另付现金。你确认这次报价后才上传。安装和询价不上传商品图，也不消耗算粒。已有底稿可以直接免费出图。
 
 首次配置用你有权使用的 [佐糖 API Key](https://picwish.cn/my-account?subRoute=api-key)。在本机隐藏输入框里粘贴，验证后存入个人系统凭据库。也可由宿主安全注入 `PICWISH_API_KEY`。不要在普通对话中发送密钥。公用电脑请各用独立的系统账户。
@@ -51,7 +53,7 @@ macOS 上可自动识别围巾/毛巾，也可明确使用 `--scarf`。白底图
 
 ## 给安装 Agent
 
-需要 Python 3.9+ 和带 npm 的 Node.js（建议 22 或 24）。首次自检从 npm 下载锁定的 sharp 依赖。普通流程的 Python 代码只用标准库；可选的 macOS 围巾/毛巾模式另需 Pillow、NumPy、SciPy 和系统自带的 Swift/Vision，可用 `python3 -m pip install Pillow NumPy SciPy` 安装像素处理依赖。使用以下任一方式，只安装本目录。
+需要 Python 3.9+ 和带 npm 的 Node.js（建议 22 或 24）。首次自检从 npm 下载锁定的 sharp 依赖。普通流程的 Python 代码只用标准库；可选的 macOS 围巾/毛巾模式另需 Pillow、NumPy、SciPy 和系统自带的 Swift/Vision。`setup` 与 `doctor` 会自动检查并通过 `scarf_mode.ready`、`missing_packages`、`install_command` 和 `next` 给出结果；取得用户同意后可用给出的命令安装 Python 依赖，再重新自检。使用以下任一方式，只安装本目录。
 
 1. 宿主有 GitHub Skill 安装器时，指定仓库 `xiangruiai/xiangruiai-toolkit`，分支 `main`，路径 `skills/内容设计/ecommerce-artwork`。在装好的目录执行 `python3 -B scripts/ecommerce.py setup`。不要把中文目录替换成 URL 编码。首次发现可能需要新开对话或重启宿主。
 2. 已下载本目录时，在该目录运行下面与宿主对应的一条命令。安装器会复制文件、自检，缺少凭据且指定 `--prompt` 时打开本地隐藏输入框。若用户只要安装，省略 `--prompt`。已有不同版本会保留原样。
@@ -64,7 +66,7 @@ python3 -B install.py --agent gemini --prompt
 
 默认分别装入 `~/.agents/skills`、`~/.claude/skills`、`~/.gemini/skills`。其他宿主可用 `--dest` 指定其 skills 父目录。Windows 可将 `python3` 换成 `py -3`。没有桌面权限的云端 Agent 只能处理它能访问的附件或文件。
 
-读取自检 JSON。若 `key_configured=false`，当场提醒用户，在用户已要求配置时执行 `python3 -B scripts/ecommerce.py auth --gui`。已有凭据且用户要求验证时执行 `python3 -B scripts/ecommerce.py doctor --verify`。取消配置后仍可报价和处理透明底稿。不要用真实照片做安装测试。
+读取自检 JSON。必须同时查看 `scarf_mode`：若 `ready=false`，按其中的 `next` 当场说明；有缺失 Python 依赖时先征得用户同意，再运行 `install_command` 并重新 `setup`，不要擅自安装系统工具。若 `key_configured=false`，当场提醒用户，在用户已要求配置时执行 `python3 -B scripts/ecommerce.py auth --gui`。已有凭据且用户要求验证时执行 `python3 -B scripts/ecommerce.py doctor --verify`。取消配置后仍可报价和处理透明底稿。不要用真实照片做安装测试。
 
 自检应返回 `quote_required_before_charge=true`。如果已安装工具箱首次发布的未修改版本，用最新版安装器并带 `--upgrade`。旧版会备份在 skills 目录外，路径见 `previous_version_backup`。受管链接或本地改版请通过原管理器更新，保留工作目录与自定义文件。升级后重新自检。新版不沿用旧版的单图授权。
 

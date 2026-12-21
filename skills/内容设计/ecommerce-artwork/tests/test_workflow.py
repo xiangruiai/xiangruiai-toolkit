@@ -93,6 +93,21 @@ class UserWorkflow(unittest.TestCase):
                 self.call("quote", "--input", source, "--scarf")
             self.assertIn("Vision", str(caught.exception.choices))
 
+    def test_setup_automatically_checks_scarf_dependencies(self):
+        report = scarf.dependency_report(["PIL"], False)
+        with (
+            patch.object(ec, "setup_engine", return_value={"sharp": "test"}),
+            patch.object(scarf, "dependencies", return_value=report) as check,
+        ):
+            result = ec.run(self.args("setup", "--skip-key-check"))
+        check.assert_called_once_with()
+        self.assertEqual(result["scarf_mode"], report)
+        self.assertFalse(result["scarf_mode"]["ready"])
+        self.assertEqual(result["scarf_mode"]["missing_packages"], ["Pillow"])
+        self.assertIn("pip install", result["scarf_mode"]["install_command"])
+        self.assertEqual(result["new_credits"], "0")
+        self.assertEqual(result["skill_version"], "1.2.1")
+
     def test_installer_uses_exact_manifest_and_preserves_a_modified_copy(self):
         package = runpy.run_path(str(K / "install.py"))
         install = package["install"]

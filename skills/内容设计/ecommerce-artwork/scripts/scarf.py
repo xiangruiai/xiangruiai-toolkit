@@ -31,6 +31,29 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def dependency_report(missing, vision_ready):
+    packages = [{"PIL": "Pillow", "numpy": "NumPy", "scipy": "SciPy"}.get(name, name) for name in missing]
+    command = "python3 -m pip install Pillow NumPy SciPy" if missing else None
+    if missing:
+        next_step = (
+            "围巾/毛巾模式缺少 Python 依赖：" + "、".join(packages)
+            + "。经用户同意后运行 install_command，再执行 setup 复检；普通抠图不受影响。"
+        )
+    elif not vision_ready:
+        next_step = "围巾/毛巾模式需要 macOS 及可用的 Swift/Vision，请检查系统和命令行开发者工具；普通抠图不受影响。"
+    else:
+        next_step = "围巾/毛巾模式的本地依赖与 Swift/Vision 均已就绪。"
+    return {
+        "ready": not missing and vision_ready,
+        "pixel_ready": not missing,
+        "missing": list(missing),
+        "missing_packages": packages,
+        "vision_ready": vision_ready,
+        "install_command": command,
+        "next": next_step,
+    }
+
+
 def dependencies():
     missing = []
     for name in ("PIL", "numpy", "scipy"):
@@ -38,11 +61,7 @@ def dependencies():
             __import__(name)
         except ImportError:
             missing.append(name)
-    return {
-        "pixel_ready": not missing,
-        "missing": missing,
-        "vision_ready": sys.platform == "darwin" and bool(shutil.which("swift")),
-    }
+    return dependency_report(missing, sys.platform == "darwin" and bool(shutil.which("swift")))
 
 
 def vision_binary(work):
