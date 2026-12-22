@@ -337,8 +337,8 @@ def _screen_content(rgb, support, main_area):
 def auto_verdict(metrics, white, islands):
     """Rule-based pre-screen aligned with references/quality.md thresholds.
 
-    Returns (verdict, reasons). Pre-screen only: 6–8x visual review (labels,
-    hanging tags, fringe/texture) is always required before delivery.
+    Pre-screen only. Compare the original with the output before delivery.
+    Use a separate zoom check for selected regions or unresolved concerns.
     """
     fails, warns = [], []
     if not white.get("background_ffffff"):
@@ -484,7 +484,19 @@ def output_paths(out_dir, stem, sizes, jpg, transparent=False):
     return [out_dir / f"{stem}_{size}{suffix}" for size in sizes for suffix in suffixes]
 
 
-def run_one(gen_path, out_dir, stem, sizes_req, jpg, overwrite, ref_path=None, *, transparent=False, generated=False):
+def _quantity_hint(mask, requested):
+    # Touching items may share a region. Count foreground only AFTER removing
+    # verified backdrop noise. Never erase pixels or infer SKU identity here.
+    labels, count = ndimage.label(mask)
+    areas = np.bincount(labels.ravel())[1:] if count else np.array([])
+    regions = int(np.count_nonzero(areas > max(4, mask.sum() * min(.09, .4 / requested))))
+    if regions != requested:
+        return f"check_quantity:expected={requested},regions={regions}"
+    return None
+
+
+def run_one(gen_path, out_dir, stem, sizes_req, jpg, overwrite, ref_path=None, *, transparent=False,
+            generated=False, expected_count=None):
     gen_path, out_dir = Path(gen_path), Path(out_dir)
     protected = [gen_path]
     ref = ref_size = None
@@ -510,6 +522,11 @@ def run_one(gen_path, out_dir, stem, sizes_req, jpg, overwrite, ref_path=None, *
         "has_transparency": rgba is not None, "isolated_islands": source_islands,
         **_aggregate([_screen_content(rgb, support, source_islands["main_area"])]),
     }
+    if expected_count:
+        measured = np.asarray(rgba.getchannel("A")) >= 96 if rgba is not None else ink_mask(rgb)
+        quantity = _quantity_hint(measured, expected_count)
+        if quantity:
+            source.update(_aggregate([(source["auto_verdict"], source["auto_reasons"]), ("warn", [quantity])]))
     if reason:
         severity = "warn" if reason == "studio_white_normalized" else "fail"
         source.update(_aggregate([(source["auto_verdict"], source["auto_reasons"]), (severity, [reason])]))

@@ -59,7 +59,7 @@ class SkillManifest(unittest.TestCase):
         p = run_cli(SCRIPTS / "ecommerce.py", "setup", "--skip-key-check")
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
-        self.assertEqual(data["skill_version"], "4.2.0")
+        self.assertEqual(data["skill_version"], "4.3.0")
         self.assertEqual(data["default_standard"], "clean")
         self.assertEqual(set(data["routes"]), {"local", "cutout", "refine"})
         self.assertFalse(data["quote_required_before_charge"])

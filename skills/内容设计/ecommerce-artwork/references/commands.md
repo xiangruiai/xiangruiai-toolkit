@@ -2,6 +2,22 @@
 
 以下从已安装的技能目录运行。`$PY` 为通过自检的 Python 3.9+，`$ORIG` 是原图文件夹，`$WORK` 为独立、私有、持久的本次工作目录。路径可含空格。命令由 Agent 填写真实路径和用户给出的预算（如有），不让用户照抄变量。
 
+## 常规单张附件
+
+发来普通商品原片说“美化”时用 `quick`。看清的单张照片直接从第一条命令开始。以一双鞋为例，`--pair` 说明有两件，`--issue external` 处理手脚和无关道具。没有这些情况就省略相应参数。
+
+```sh
+"$PY" -B scripts/ecommerce.py quick --direct --input "$FILE" --out "$WORK/shoes" --pair --issue external
+```
+
+打开 `comparison`，左侧原片按 EXIF 方向显示，最长边超过 1600 才缩小。右侧完整保留 1600 白底图像素。确认数量、材质、配色、摆法和清理位置。正常情况只需看这一页。若有无法判断的遮挡、漏标或缺件，按[验收说明](quality.md)查具体位置。通过目检后再执行下方命令。
+
+```sh
+"$PY" -B scripts/ecommerce.py audit --out "$WORK/shoes" --reviewed
+```
+
+`delivery_ready=true` 时 `files` 依次给出 1600、1088 的 PNG 路径，直接交付。若失败只处理报告中的问题，不重新生图。此入口限一张明确原片、默认白底和默认模型，不接收多图、展开、对比、手动区域、额外模型或报价参数。要先询价时从一开始就用 `quote`。限定总预算用 `--max-cost-cny`。
+
 ## 安装与凭据
 
 ```sh
@@ -20,7 +36,7 @@ python3 -B scripts/ecommerce.py setup
 
 ## 自然语言选图
 
-收到“美化”“美美化”“抠图”或当前任务对应的商品原片时，先检查实际附件和可复用结果。明确的商品美化直接按默认标准开始。效果截图仅用于说明，用户只问图片内容时不启动修图。宿主没有接收到只发图的消息时，让用户随图说“美化”。`美化`、`美美化`、`抠图` 和 `beautify` 等同于 `cutout`。日常执行带 `--direct`。用户明确只想问价时才改用 `quote`，不上传。
+收到“美化”“美美化”“抠图”或当前任务对应的商品原片时，先检查实际附件和可复用结果。明确的商品美化直接按默认标准开始。效果截图仅用于说明，用户只问图片内容时不启动修图。宿主没有接收到只发图的消息时，让用户随图说“美化”。`美化`、`美美化`、`抠图` 和 `beautify` 等同于 `cutout`。附件单图用上面的 `quick --direct`。其他明确的在线处理带 `--direct`。用户明确只想问价时才改用 `quote`，不上传。
 
 已经看清的单张附件直接使用下方单图命令。需要定位文件、检查目录或放大局部时才单独预检。
 
@@ -35,9 +51,9 @@ python3 -B scripts/ecommerce.py setup
 
 每页 25 张。`--marks` 用本机 macOS Vision 标注疑似文字、条码区域，索引是原图编号，像素框从左上角起算。`--vision` 提示品类和常见外物。都不识别“这一定是品牌”，也不会擦图。无 Swift 或非 Mac 环境直接看联系表和放大原图。不能只看第一张就决定整批都用同一路线。
 
-## 促销贴片、包装和吊牌
+## 用户明确要求逐区检查时
 
-先看整体，再看四角、边缘和商品正面。预检的 `--zones` 会额外生成 `zone_sheets`。每行最左是原图，后面是指定区域，按清单编号对应。直接看图确认文字以外的图形。坐标按正向显示的原片分九格。
+去角标、包装与吊牌本身无需逐格复核。用 `--issue` 描述问题即可。需要指定区域时，预检的 `--zones` 会额外生成 `zone_sheets`。每行最左是原图，后面是指定区域，按清单编号对应。直接看图确认文字以外的图形。坐标按正向显示的原片分九格。
 
 | 左 | 中 | 右 |
 | --- | --- | --- |
@@ -56,7 +72,7 @@ python3 -B scripts/ecommerce.py setup
 `quote` / `cutout`、`local --candidate` 或精修计划的 `zones` 把指定位置列为必查区域。按图调整，别把示例位置套到每张图。`detail` 逐处登记原图和成品的对应放大框，缺一处都不能完成验收。
 
 - 浮在画面上的火花、无字奖章、图框、价格气泡和宣传图标用 `--issue overlay`。保留商品本身的普通印花和装饰。包装纸带、一次性固定件用 `--issue packaging`，真实背带、腕绳和绳结要留。
-- 多层标签用 `--issue tag`。例如 `--zones right,bottom-right --remove "整叠深蓝吊牌、白卡、底卡、专用扣绳和阴影，外侧还原背景，内侧照原褶皱续接绒毛"`。区分外挂卡片和缝进面料的标体。卡片跨过商品轮廓时逐层核对，不留边角。
+- 多层标签用 `--issue tag`。例如 `--remove "整叠深蓝吊牌、白卡、底卡、专用扣绳和阴影，外侧还原背景，内侧照原褶皱续接绒毛"`。区分外挂卡片和缝进面料的标体。卡片跨过商品轮廓时逐层核对，不留边角。
 - 只说“抠图”保持原摆法。用户明确要求“展开做平铺”才在同一张原图的报价和执行参数中加 `--view flat-lay --reference "$SAME_ITEM_FLAT"`。先目检确保第二张是同款同色且真实展开的参考。禁止拿别款、截图缩略图或复制原片代替。仅将用户指定的原片与同款参考图交给方舟，缺参考先停该张。
 - 遮挡只涉及可由相邻重复纹理验证的小片区域时，保留轮廓并重点复核。挡住无法确认的领型、结构或配件时标 `--issue occluded`，找到同款同色可靠参考后才附 `--reference` 继续。普通参考图不会触发展开。
 
@@ -70,7 +86,7 @@ python3 -B scripts/ecommerce.py setup
 
 `local` 只用已有透明或干净白底、单色近白底。原场景图需先分离商品。`--candidate` 表示已有的独立精修候选，和 `--input` 按相同顺序配对。不能凭目录里有同名图认定已处理。`remember` 只绑定已经对照通过、坐标和像素尺寸与原图一致的透明 PNG，不能覆盖另一版。只在该原片确实需要已复核的旋转角度时加 `--angle`。重复图换名字也能命中，内容变化后重新判断。
 
-## 单图和同类批量
+## 有额外规格的单图和同类批量
 
 看图后决定本次处理标准。白底或透明原图上有字、品牌标识、吊牌或道具时，分别明确传 `--issue text`、`--issue brand`、`--issue tag`、`--issue external`。可重复。再写清要移除和保留的位置。这样会直接对原片做一次编辑。图标归属不清或实物被遮挡，标 `--issue uncertain-mark` 或 `--issue occluded` 先核对。只有用户明确要保留原字原标才用 `--standard preserve`。
 
@@ -82,7 +98,7 @@ python3 -B scripts/ecommerce.py setup
   --remove "杯底商标、纸吊牌和专用挂绳、桌面" --keep "盖子、把手、磨砂质感与浮雕花纹"
 ```
 
-打开 `results.comparison`、`results.first.max_white`。如果指定了 `--zones` 或发现真实疑点，按[验收说明](quality.md)逐处放大。核对通过后再运行。
+这一节的 `cutout` 要打开 `results.comparison`、`results.first.max_white`。单图 `quick` 已包含原尺寸白底图，只打开 `comparison` 一次。如果指定了 `--zones` 或发现真实疑点，按[验收说明](quality.md)逐处放大。核对通过后再运行。
 
 ```sh
 "$PY" -B scripts/ecommerce.py audit --out "$WORK/cup" --reviewed
@@ -92,7 +108,7 @@ python3 -B scripts/ecommerce.py setup
 - **明确要报价**时，把 `美化 --direct` 改为 `quote`，移除执行参数。看 `requested`、`unique_images`、`local`、`reused`、`skipped`、`price_breakdown` 和 `estimate.total_cny`。`to_generate` 是去重后的新增请求数，`images_to_send` 含参考图。只问价不提交。接受本次报价再换 `cutout --confirmed --expect "$CODE" --max-cost-cny "$CAP_CNY"`，其余参数不变。预演码一小时有效，只能用一次。参数或原片变化后不得沿用旧确认。纯复用无需确认码。
 - 为兼容旧脚本，裸 `cutout` 无执行参数时仍不产生新费用。不要把这个兼容入口当成日常工作流。用户已经要求先询价时，不用 `--direct` 代替报价确认。后台成本字段留作核账，平时直接交图。
 - 未指定模型默认 Flash。明确指定才用 `--model 5.5`。明确要求同条件对比才用 `--compare`，同图同提示词两款各一次。返回 `comparison.png` 和两套独立目录，只交选中版本。
-- `--size 1600x1600` 为生成尺寸，`--sizes 1088,1600` 为本地导出尺寸。`--transparent` 要求真实透明稿，`--white-only` 只要白底。普通原片生成透明图需明确选择 5.5。件数提示 `--count 2`。
+- `--size 1600x1600` 为生成尺寸，`--sizes 1088,1600` 为本地导出尺寸。`--transparent` 要求真实透明稿，`--white-only` 只要白底。普通原片生成透明图需明确选择 5.5。`quick`、`quote` 和 `cutout` 都支持 `--pair`，等同于 `--count 2`。成套两件同框只生成一张。
 - 一次 `--input` 可选多张。整批用 `--folder "$ORIG" --recursive --inventory "$INVENTORY"`，`$INVENTORY` 为 `inspect` 生成的初始清单。选定原片、差异化要求用[逐图计划](generation.md)。`--workers` 可取 1–4，默认 4。按账号限制下调。一次批量调用，不要为每张图单独启动生成进程。
 - `cutout` 已包含收尾。若仅需换尺寸或完善排版，先用原稿或私有回执，不能因预筛提示重新生成。`timing_s.total` 是进程内处理时长，`generation` 是请求执行（含读写及复用）耗时，`export` 为本地收尾时长，单位秒。宿主思考、启动和查看文件的时间另计。
 

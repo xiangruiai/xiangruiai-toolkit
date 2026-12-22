@@ -90,55 +90,43 @@ def _check_candidates(pairs):
             raise ValueError("不同原片共用了同一个候选图，可能跨款，请逐张核对原片和候选图。")
 
 
-def _prepare(row, folder, expected_count):
+def _prepare(row, folder):
     src = Path(row["master"])
     data = secure_bytes(src, row["master_sha256"])
-    im, _, _ = opened(data, src.suffix)
+    im, fmt, rewrite = opened(data, src.suffix)
     alpha = im.getchannel("A") if im.mode == "RGBA" else None
     has_alpha = alpha is not None and alpha.getextrema()[0] < 255
-    reasons = []
-    if expected_count:
-        # A single product may have multiple parts and adjacent items may touch.
-        # Connected components are only a reason to look, never a deletion rule.
-        import numpy as np
-        from scipy import ndimage
-        if has_alpha:
-            mask = np.asarray(alpha) >= 96
-        else:
-            import finalize
-            mask = finalize.ink_mask(finalize.normalize_background(np.asarray(im.convert("RGB"))))
-        groups, count = ndimage.label(mask)
-        areas = np.bincount(groups.ravel())[1:] if count else np.array([])
-        big = areas[areas > max(4, mask.sum() * min(.09, .4 / expected_count))]
-        if len(big) != expected_count:
-            reasons.append(f"check_quantity:expected={expected_count},regions={len(big)}")
+    master = None
     if has_alpha:
         master = folder / "original-alpha.png"
         atomic(master, image_bytes(im))
-    else:
-        master = None
+    # The existing verified PNG bytes are already a private snapshot. Do not
+    # re-encode an opaque 1600px master just to open it again for the layout.
+    if fmt == "PNG" and not rewrite and not has_alpha and not row.get("angle"):
+        rendered = folder / "working.png"
+        atomic(rendered, data)
+        return rendered, master
     if row.get("angle", 0):
         if not has_alpha:
             raise ValueError("仅透明底稿可使用复核过的旋转角度。")
         im = im.rotate(-row["angle"], resample=Image.Resampling.BICUBIC, expand=True)
     rendered = folder / "working.png"
     atomic(rendered, image_bytes(im))
-    return rendered, master, reasons
+    return rendered, master
 
 
 def _write_item(row, folder, sizes, jpg, white_only, count):
     import finalize
 
-    prepared, master, flags = _prepare(row, folder, count)
+    prepared, master = _prepare(row, folder)
     alpha = bool(master and not white_only)
     if row.get("alpha_required") and not alpha:
         raise ValueError("要求交付透明稿，但结果没有真实透明度。")
     options = {"generated": True} if row["kind"] in DETAIL_ROUTES else {}
-    result = finalize.run_one(prepared, folder, "result", sizes, jpg, False, transparent=alpha, **options)
+    result = finalize.run_one(prepared, folder, "result", sizes, jpg, False, transparent=alpha,
+                              expected_count=count, **options)
     verdict = result["auto_verdict"]
-    reasons = list(dict.fromkeys(result["auto_reasons"] + flags))
-    if flags and verdict == "pass":
-        verdict = "warn"
+    reasons = result["auto_reasons"]
     assets = []
     for bitmap in result["outputs"]:
         size = bitmap["size"]
@@ -178,6 +166,44 @@ def _proof(tile, column, file, background):
         box = Image.new("RGB", (224, 214), background)
         box.paste(im, ((224 - im.width) // 2, (214 - im.height) // 2), im)
     tile.paste(box, (column * 226, 0))
+
+
+def _quick_proof(out, item, row):
+    """One lossless view with the actual 1600 PNG on the right, never a thumbnail."""
+    white = max((r for r in item["files"] if r["path"].startswith("white/") and r["format"] == "PNG"),
+                key=lambda r: r["width"])
+    src = Path(row["path"])
+    before = on_white(opened(secure_bytes(src, row["sha256"]), src.suffix)[0])
+    before.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+    after = opened(secure_bytes(out / white["path"], white["sha256"]), ".png")[0]
+    if after.mode != "RGB" or after.size != (1600, 1600):
+        raise ValueError("单图复核页与白底规格不一致。")
+    sheet = Image.new("RGB", (before.width + 12 + after.width, after.height), "#eef1f3")
+    sheet.paste(before, (0, (after.height - before.height) // 2))
+    sheet.paste(after, (before.width + 12, 0))
+    page = out / "review" / "compare-0001.png"
+    data = image_bytes(sheet, compress_level=1)
+    atomic(page, data)
+    return page, sha(data)
+
+
+def _single_check(item):
+    checks = ["数量、原摆法、配色、纹理和配件", "接触位置、边缘、文字、外挂吊牌和杂物"]
+    # Explain advisory flags in the same response so the host need not parse
+    # the manifest, guess from pixel regions, or automatically request zooms.
+    follow_up = []
+    for reason in item["reasons"]:
+        if reason == "studio_white_normalized":
+            continue
+        if reason.startswith("check_quantity:"):
+            checks.append("相接商品可能算成一块，按原片目检实际件数")
+        elif reason.startswith("isolated_islands:"):
+            checks.append("分开的区域可能是成套商品，逐件对照，不凭分区数判残留")
+        else:
+            follow_up.append(reason)
+    if follow_up:
+        checks.append("重点核实 " + "、".join(follow_up))
+    return "。".join(checks)
 
 
 def _proof_pages(out, items, rows):
@@ -263,6 +289,8 @@ def build(out, rows, work, *, sizes, jpg=False, originals=False, white_only=Fals
                  "view": row.get("view", "original"), "zones": row.get("zones", []),
                  "source_size": [row["width"], row["height"]] if row.get("zones") else None,
                  "verdict": "fail", "reasons": [], "files": []}
+        if row.get("quick"):
+            entry["quick"] = True
         private_rows.append({"path": row["path"], "sha256": row["sha256"], "additional": row.get("additional", [])})
         try:
             validate_source(row)
@@ -316,13 +344,21 @@ def seal(out, work, items, private_rows, sizes, jpg, originals, source_scope):
     counts = {"pass": 0, "warn": 0, "fail": 0}
     for item in items:
         counts[item["verdict"]] += 1
-    review = _proof_pages(out, items, private_rows)
+    if len(items) == 1 and items[0].get("quick") and not counts["fail"]:
+        comparison, proof_hash = _quick_proof(out, items[0], private_rows[0])
+        review = comparison.parent
+    else:
+        review = _proof_pages(out, items, private_rows)
+        comparison = review / "compare-0001.jpg"
+        proof_hash = None
     _csv_file(out / "checklist.csv", items)
     _csv_file(out / "issues.csv", [e for e in items if e["verdict"] != "pass"])
     token = (out / ".ecommerce-output").read_text("ascii")
     manifest = {"version": 2, "id": token, "sizes": sizes, "jpg": jpg,
                 "originals": originals, "total": len(items), "counts": counts,
                 "manual_review_required": True, "items": items}
+    if proof_hash:
+        manifest["comparison_sha256"] = proof_hash
     save_json(out / "manifest.json", manifest)
     save_json(work / "deliveries" / (token + ".json"), {
         "target": str(out), "sources": private_rows, "scope": source_scope, "manifest_sha256": digest(manifest),
@@ -337,7 +373,8 @@ def seal(out, work, items, private_rows, sizes, jpg, originals, source_scope):
     if whites:
         first_paths["max_white"] = str(out / max(whites, key=lambda f: f["width"])["path"])
     return {"out": str(out), "counts": counts, "total": len(items), "first": first_paths,
-            "comparison": str(review / "compare-0001.jpg"),
+            "comparison": str(comparison),
+            **({"single_check": _single_check(first)} if proof_hash else {}),
             "proofs": str(review), "manifest": str(out / "manifest.json"), "checklist": str(out / "checklist.csv"),
             "issues": str(out / "issues.csv"), "manual_review_required": True,
             "detail_required": sum(_needs_detail(x) for x in items),
@@ -400,6 +437,14 @@ def audit(out, work, reviewed=False, pack=None, include_originals=False, marks=F
     if include_originals and (not manifest["originals"] or not pack):
         raise ValueError("原片打包需要 --pack 及已导出的完整原图副本。")
     files, issues, missing_details, unchecked = [], [], [], []
+    if manifest.get("comparison_sha256"):
+        page = out / "review" / "compare-0001.png"
+        try:
+            if page.parent.is_symlink():
+                raise ValueError("复核位置异常。")
+            secure_bytes(page, manifest["comparison_sha256"])
+        except (OSError, ValueError):
+            issues.append({"reason": "原片与白底复核页缺失或发生变化。"})
     declared = [record["path"] for item in manifest["items"] for record in item["files"]]
     expected = set(declared)
     if len(declared) != len(expected):
@@ -508,6 +553,9 @@ def audit(out, work, reviewed=False, pack=None, include_originals=False, marks=F
             result["includes_originals"] = include_originals
             result["zip"] = str(dest.resolve())
             result["zip_checked"] = True
+        if manifest.get("comparison_sha256"):
+            result["files"] = [str(out / r["path"]) for r in sorted(files, key=lambda f: -f["width"])
+                               if r["format"] == "PNG" and r["path"].startswith("white/")]
         result["reviewed_rows"] = len(anchor["sources"])
         save_json(work / "deliveries" / (token + "-review.json"),
                   {**result, "manifest_sha256": anchor["manifest_sha256"],
