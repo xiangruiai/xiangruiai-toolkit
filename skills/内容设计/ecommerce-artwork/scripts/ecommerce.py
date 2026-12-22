@@ -13,7 +13,7 @@ import credentials
 import regions
 import recognize
 
-VERSION = "4.4.0"
+VERSION = "4.5.0"
 NAME = "ecommerce-artwork"
 BEAUTIFY_ALIASES = ("beautify", "美化", "美美化", "抠图")
 LIBS = {"PIL": "Pillow>=10", "numpy": "numpy>=1.24", "scipy": "scipy>=1.10"}
@@ -40,7 +40,7 @@ def dependencies(*, review=False):
     missing, versions = [], {}
     for module, spec in LIBS.items():
         # Audit and zoom only decode and check existing files with Pillow.
-        # Never import the rendering stack again to read a finished PNG.
+        # Never import the rendering stack again to read a finished image.
         if review and module != "PIL":
             continue
         try:
@@ -102,6 +102,7 @@ def setup(skip=False):
         "single_image_command": "quick --direct",
         "batch_command": "inspect → cutout --brief → review → advance",
         "batch_pilot_per_group": 1, "remove_whole_labels": True,
+        "default_delivery": {"sizes": [1088], "white_format": "jpg", "quality": 95},
         "direct_processing": "普通单图用 quick --direct。需要时向火山方舟发送指定图片并计费，安装和询价不上传。",
         "network": False, "images_sent": 0, "new_cost_cny": "0.00",
         "key_prompt": "skipped" if skip else "not_requested", "next": next_step,
@@ -189,6 +190,14 @@ def parser():
     action("ark", "方舟模型、估价和待核账单，见 ark --help")
     # Limit the routine attachment route to one explicit input. Multi-image,
     # marked-area, quote and reference workflows keep their separate safeguards.
+    def export_format(cmd):
+        fmt = cmd.add_mutually_exclusive_group()
+        fmt.add_argument("--format", dest="white_format", choices=("jpg", "png", "both"), default="jpg",
+                         help="白底交付格式，默认只交 JPG。png 为无损，both 两种都交。")
+        fmt.add_argument("--jpg", dest="white_format", action="store_const", const="jpg",
+                         help="仅交付白底 JPG，等同 --format jpg。")
+        cmd.add_argument("--sizes", default="1088", help="交付方图边长，默认 1088，多个尺寸用英文逗号分隔")
+
     cmd = action("quick", "普通单图直接处理。仅在明确要求美化时使用，上传生成会计费。")
     cmd.add_argument("--direct", action="store_true", required=True)
     cmd.add_argument("--input", action=Once, nargs=1, required=True, metavar="FILE")
@@ -205,7 +214,7 @@ def parser():
     cmd.set_defaults(desktop=None, folder=None, desktop_folder=None, inventory=None, recursive=False,
                      view="original", standard="clean", size=arkgen.DEFAULT_SIZE, model=arkgen.DEFAULT_MODEL,
                      zones=None, reference=None, compare=False, occluded=False, extra=None, label=None,
-                     transparent=False, white_only=True, jpg=False, originals=False, sizes="1088,1600",
+                     transparent=False, white_only=True, white_format="jpg", originals=False, sizes="1088",
                      workers=arkgen.DEFAULT_CONCURRENCY, expect=None, confirmed=False)
 
     for name, hint in [("quote", "核算本次清单，不上传"), ("cutout", "方舟单图与批量做白底，明确处理用 --direct，优先本地复用"),
@@ -247,9 +256,8 @@ def parser():
             choose = cmd.add_mutually_exclusive_group()
             choose.add_argument("--compare", action="store_true", help="两种模型对同一原片的只读对照")
             choose.add_argument("--select-model", help="仅从同图对照的回执中选择 5.5 或 flash 交付")
-        cmd.add_argument("--sizes", default="1088,1600")
+        export_format(cmd)
         cmd.add_argument("--out", type=Path, required=name == "finish")
-        cmd.add_argument("--jpg", action="store_true")
         inclusion = cmd.add_mutually_exclusive_group()
         inclusion.add_argument("--originals", action="store_true", default=None, help="同时保留完整原图副本，批量默认")
         inclusion.add_argument("--no-originals", action="store_false", dest="originals", default=None,
@@ -290,7 +298,7 @@ def parser():
     cmd.set_defaults(desktop=None, desktop_folder=None)
     cmd.add_argument("--recursive", action="store_true")
     cmd.add_argument("--out", type=Path, required=True)
-    cmd.add_argument("--sizes", default="1088,1600")
+    export_format(cmd)
     cmd = action("review", "分拣已有成品，逐项记录通过、待查、拒收。不提交图片。")
     cmd.add_argument("--out", type=Path, required=True, action=Once)
     cmd.add_argument("--decisions", type=Path, action=Once)

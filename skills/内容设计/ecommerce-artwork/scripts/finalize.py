@@ -455,8 +455,8 @@ def _preflight(paths, protected, overwrite):
             raise ValueError(f"输出目录不可用 {path.parent}")
 
 
-def save_image(arr, out_dir, name, jpg, overwrite, transparent_image=None, hashes=None):
-    paths = {"png": out_dir / f"{name}.png"}
+def save_image(arr, out_dir, name, jpg, overwrite, transparent_image=None, hashes=None, *, jpg_only=False):
+    paths = {} if jpg_only else {"png": out_dir / f"{name}.png"}
     if jpg:
         paths["jpg"] = out_dir / f"{name}.jpg"
     if transparent_image is not None:
@@ -469,7 +469,8 @@ def save_image(arr, out_dir, name, jpg, overwrite, transparent_image=None, hashe
         pictures.atomic(paths[fmt], data, replace=overwrite)
 
     im = Image.fromarray(arr)
-    write("png", pictures.image_bytes(im))
+    if not jpg_only:
+        write("png", pictures.image_bytes(im))
     if jpg:
         write("jpg", pictures.image_bytes(im, "JPEG", quality=95, subsampling=0))
     if transparent_image is not None:
@@ -477,10 +478,12 @@ def save_image(arr, out_dir, name, jpg, overwrite, transparent_image=None, hashe
     return {fmt: str(path) for fmt, path in paths.items()}
 
 
-def output_paths(out_dir, stem, sizes, jpg, transparent=False):
+def output_paths(out_dir, stem, sizes, jpg, transparent=False, *, jpg_only=False):
     if not stem or stem in (".", "..") or "/" in stem or "\\" in stem:
         raise ValueError("输出文件前缀应是单个文件名")
-    suffixes = [".png"] + ([".jpg"] if jpg else []) + (["_transparent.png"] if transparent else [])
+    if jpg_only and not jpg:
+        raise ValueError("仅交付 JPG 时必须启用 JPG 输出。")
+    suffixes = ([] if jpg_only else [".png"]) + ([".jpg"] if jpg else []) + (["_transparent.png"] if transparent else [])
     return [out_dir / f"{stem}_{size}{suffix}" for size in sizes for suffix in suffixes]
 
 
@@ -496,7 +499,7 @@ def _quantity_hint(mask, requested):
 
 
 def run_one(gen_path, out_dir, stem, sizes_req, jpg, overwrite, ref_path=None, *, transparent=False,
-            generated=False, expected_count=None):
+            generated=False, expected_count=None, jpg_only=False):
     gen_path, out_dir = Path(gen_path), Path(out_dir)
     protected = [gen_path]
     ref = ref_size = None
@@ -507,7 +510,7 @@ def run_one(gen_path, out_dir, stem, sizes_req, jpg, overwrite, ref_path=None, *
         ref = ref_support if ref_rgba is not None else ink_mask(normalized)
         ref_size = list(ref.shape[::-1])
     sizes = list(sizes_req or ([max(ref_size)] if ref_size else DEFAULT_SIZES))
-    _preflight(output_paths(out_dir, stem, sizes, jpg, transparent), protected, overwrite)
+    _preflight(output_paths(out_dir, stem, sizes, jpg, transparent, jpg_only=jpg_only), protected, overwrite)
     rgb, rgba = _read(gen_path)
     if transparent and rgba is None:
         raise ValueError("导出透明稿需要带实际透明度的底稿，不能从白底图推测透明通道")
@@ -538,13 +541,14 @@ def run_one(gen_path, out_dir, stem, sizes_req, jpg, overwrite, ref_path=None, *
         rendered, expected, scale = _render(rgb, support, canvas, target, rgba=rgba)
         out = _on_white(rendered) if rgba is not None else np.asarray(rendered)
         hashes = {}
-        paths = save_image(out, out_dir, f"{stem}_{size}", jpg, overwrite, rendered if transparent else None, hashes)
+        paths = save_image(out, out_dir, f"{stem}_{size}", jpg, overwrite,
+                           rendered if transparent else None, hashes, jpg_only=jpg_only)
         checks = {fmt: _check_file(path, fmt, expected, reference, scale, source, rendered, hashes[fmt])
                   for fmt, path in paths.items()}
-        primary = checks["png"]
+        primary = checks["jpg" if jpg_only else "png"]
         status = _aggregate([(c["auto_verdict"], c["auto_reasons"]) for c in checks.values()])
         outputs.append({"size": size, **paths, "checks": checks, **primary, **status})
-    # Legacy metrics correspond to the first actual PNG. No other size/format
+    # Metrics refer to the primary exported file. No other size/format
     # can silently inherit its verdict or be ignored by the aggregate.
     status = _aggregate([(r["auto_verdict"], r["auto_reasons"]) for r in outputs])
     first = outputs[0]

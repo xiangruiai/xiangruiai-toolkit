@@ -127,7 +127,7 @@ class Batch(unittest.TestCase):
             self.assertTrue(done["delivery_ready"], done)
             self.assertEqual(done["cumulative_estimate_cny"], .60)
             self.assertEqual(sorted(p.name for p in (self.out / "white/256").iterdir()),
-                             [p.name for p in self.inputs])
+                             [p.with_suffix(".jpg").name for p in self.inputs])
             self.assertTrue(self.cli("audit", "--out", self.out, "--reviewed",
                                      "--pack", self.root / "verified.zip")["zip_checked"])
             self.proceed(last, expected=2)
@@ -241,8 +241,8 @@ class Batch(unittest.TestCase):
             self.cli("review", "--out", self.out, "--decisions", self.choices({"review": r}))
             self.cli(*merge)
             self.assertTrue(self.cli("audit", "--out", combined, "--reviewed")["delivery_ready"])
-            self.assertEqual((self.out / "white/256/03.png").read_bytes(),
-                             (combined / "white/256/03.png").read_bytes())
+            self.assertEqual((self.out / "white/256/03.jpg").read_bytes(),
+                             (combined / "white/256/03.jpg").read_bytes())
             self.assertEqual(post.call_count, 4)
 
     def test_no_bypass_by_renaming_prompt_or_replacing_a_pending_photo(self):
@@ -394,3 +394,111 @@ class Batch(unittest.TestCase):
             self.cli("cutout", "--direct", "--input", original, "--repair-from", self.out, "--out",
                      self.root / "repair", "--sizes", 256)
             post.assert_called_once()
+
+    def test_default_shipping_is_one_actual_1088_jpeg_per_position(self):
+        from PIL.JpegImagePlugin import get_sampling
+        import zipfile
+        self.prepare(3)
+        with self.mock() as post:
+            sample = self.cli("抠图", "--direct", "--folder", self.raw, "--brief", self.brief,
+                              "--out", self.out)
+            max_white = Path(sample["review"]["pending"][0]["max_white"])
+            self.assertEqual(max_white.suffix, ".jpg")
+            self.assertEqual(sample["results"]["sizes"], [1088])
+            self.assertEqual(sample["results"]["white_format"], "jpg")
+            first_bytes = max_white.read_bytes()
+            group = self.proceed(sample)
+            done = self.proceed(group)
+            self.assertTrue(done["delivery_ready"])
+            self.assertEqual(done["delivery_dirs"], [str(self.out / "white/1088")])
+            self.assertEqual(done["delivery_count"], 3)
+            self.assertNotIn("delivery_dirs", sample)
+            self.assertNotIn("delivery_dirs", group)
+            self.assertEqual(post.call_count, 3)
+            self.assertEqual({json.loads(c.args[0].data)["size"] for c in post.call_args_list}, {"1600x1600"})
+            self.assertEqual((self.out / "white/1088/03.jpg").read_bytes(), first_bytes)
+            pack = self.root / "deliver.zip"
+            result = self.cli("audit", "--out", self.out, "--reviewed", "--pack", pack)
+            self.assertEqual((result["packed_files"], result["white_format"], result["sizes"]), (3, "jpg", [1088]))
+            self.assertFalse((self.out / "alpha").exists())
+            self.assertFalse((self.out / "white/1600").exists())
+            with zipfile.ZipFile(pack) as z:
+                self.assertEqual(sorted(z.namelist()), ["white/1088/%02d.jpg" % i for i in (1, 2, 3)])
+                for path in z.namelist():
+                    data = z.read(path)
+                    self.assertEqual(data, (self.out / path).read_bytes())
+                    with Image.open(io.BytesIO(data)) as photo:
+                        self.assertEqual((photo.format, photo.mode, photo.size), ("JPEG", "RGB", (1088, 1088)))
+                        self.assertEqual(get_sampling(photo), 0)  # 4:4:4
+                        self.assertEqual([photo.getpixel(p) for p in ((0, 0), (1087, 0), (0, 1087), (1087, 1087))],
+                                         [(255, 255, 255)] * 4)
+            self.assertEqual(post.call_count, 3)
+
+    def test_changing_delivery_format_keeps_the_provider_master_and_no_new_post(self):
+        raw = self.image("围巾.png", background="tan")
+        with self.mock() as post:
+            old = self.cli("cutout", "--direct", "--input", raw, "--sizes", "1088,1600",
+                           "--format", "png", "--out", self.out)
+            self.assertEqual(old["requests"], 1)
+            self.assertTrue((self.out / "white/1600/围巾.png").is_file())
+            restored = self.cli("recover", "--input", raw, "--out", self.root / "restored")
+            white = Path(restored["review"]["pending"][0]["max_white"])
+            self.assertEqual((white.parent.name, white.suffix), ("1088", ".jpg"))
+            self.assertEqual(restored["review"]["pending"][0]["master_sha256"],
+                             json.loads(Path(old["results"]["manifest"]).read_bytes())["items"][0]["master_sha256"])
+            for i, flags in enumerate(([], ["--jpg"], ["--format", "jpg"], ["--format", "both"])):
+                target = self.root / f"new-{i}"
+                r = self.cli("cutout", "--direct", "--input", raw, *flags, "--out", target)
+                self.assertEqual((r["requests"], r["reused"], r["new_cost_cny"]), (0, 1, 0))
+                jpg = target / "white/1088/围巾.jpg"
+                self.assertEqual(jpg.read_bytes(), white.read_bytes())
+                self.assertEqual((target / "white/1088/围巾.png").exists(), i == 3)
+                self.assertEqual(r["results"]["white_format"], "both" if i == 3 else "jpg")
+                self.assertEqual(Path(r["results"]["first"]["max_white"]).suffix, ".png" if i == 3 else ".jpg")
+            post.assert_called_once()
+
+    def test_jpeg_detail_and_audit_cannot_be_certified_after_replacement(self):
+        raw = self.image("光泽杯.png", background="white")
+        with self.mock() as post:
+            self.cli("quick", "--direct", "--input", raw, "--out", self.out)
+            path = self.out / "white" / "1088" / "光泽杯.jpg"
+            with Image.open(path) as img:
+                checked = img.crop((152, 332, 181, 356)).resize((29 * 6, 24 * 6), Image.Resampling.NEAREST)
+            detail = self.cli("detail", "--out", self.out, "--id", 1, "--box", "152,332,29,24",
+                              "--source-box", "48,90,29,24")
+            with Image.open(detail["comparison"]) as panel:
+                self.assertEqual(panel.crop((panel.width - checked.width, 0, *panel.size)).tobytes(),
+                                 checked.tobytes())
+            self.assertTrue(self.cli("audit", "--out", self.out, "--reviewed")["delivery_ready"])
+            path.write_bytes(raw.read_bytes())  # PNG disguised as JPG
+            pack = self.root / "changed.zip"
+            r = self.cli("audit", "--out", self.out, "--reviewed", "--pack", pack, expected=2)
+            self.assertFalse(r["delivery_ready"])
+            self.assertFalse(pack.exists())
+            self.assertNotIn("delivery_dirs", r)
+            self.assertNotIn("files", r)
+            post.assert_not_called()
+
+    def test_explicit_transparent_request_keeps_real_png_and_jpeg_white(self):
+        original = self.image("透明袋.png")
+        result = self.cli("local", "--input", original, "--transparent", "--out", self.out)
+        self.assertFalse(result["network"])
+        with Image.open(result["results"]["first"]["transparent"]) as alpha:
+            self.assertEqual((alpha.format, alpha.mode, alpha.size), ("PNG", "RGBA", (1088, 1088)))
+            self.assertEqual(alpha.getextrema()[3], (0, 255))
+        with Image.open(result["results"]["first"]["max_white"]) as white:
+            self.assertEqual((white.format, white.mode, white.size), ("JPEG", "RGB", (1088, 1088)))
+        self.assertFalse(list((self.out / "white").rglob("*.png")))
+        ready = self.cli("audit", "--out", self.out, "--reviewed")
+        self.assertEqual(ready["delivery_dirs"], [str(self.out / f"{s}/1088") for s in ("white", "alpha")])
+        self.assertEqual(ready["files"], [result["results"]["first"][k] for k in ("max_white", "transparent")])
+        self.assertEqual(ready["delivery_count"], 2)
+
+    def test_mixed_formats_cannot_be_combined_as_a_uniform_catalogue(self):
+        raw = [self.image("A.png"), self.image("B.png", color="#333366")]
+        folders = [self.root / "first", self.root / "second"]
+        for original, folder, fmt in zip(raw, folders, ("jpg", "both")):
+            self.cli("local", "--input", original, "--out", folder, "--format", fmt)
+        failed = self.cli("combine", "--folder", self.raw, "--out", self.out, "--from", *folders, expected=2)
+        self.assertIn("规格", failed["error"])
+        self.assertFalse(self.out.exists())

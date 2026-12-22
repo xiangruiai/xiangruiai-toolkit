@@ -3,7 +3,7 @@
 import json
 import secrets
 
-from pictures import atomic, digest, save_json, secure_bytes
+from pictures import atomic, digest, save_json, secure_bytes, white_record
 
 
 def required(manifest):
@@ -210,8 +210,7 @@ def summary(out, work, anchor, manifest, rows, checks):
     groups_by_state = {"reject": rejected, "pending": pending, "pass": approved}
     for source, item in zip(anchor["sources"], manifest["items"]):
         decision = rows[item["id"]]
-        white = max((r for r in item["files"] if r["path"].startswith("white/") and r["format"] == "PNG"),
-                    key=lambda r: r["width"], default=None)
+        white = white_record(item["files"])
         entry = {**decision, "source": source["path"], "source_sha256": item["source_sha256"],
                  "master_sha256": item.get("master_sha256"), "max_white": str(out / white["path"]) if white else None,
                  "max_white_sha256": white["sha256"] if white else None,

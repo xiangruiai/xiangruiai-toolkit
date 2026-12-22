@@ -46,7 +46,7 @@
 
 ## 参数和价格
 
-- 默认火山方舟 Seedream 5.0 Flash，`1600x1600`、PNG、`opaque`、`b64_json`，不加可见水印。每张输出约 ¥0.12，参考图输入免费。单张输出最多 10 张同一商品的参考图。勿把不同款式放进同一请求。单图多角度用 `--input 原图 参考图 --bundle --out 候选.png`，或计划行的 `input` 数组。第一个文件是要交付的原片。
+- 默认火山方舟 Seedream 5.0 Flash，生成底稿用 `1600x1600`、PNG、`opaque`、`b64_json`，不加可见水印。本地排版默认交付一份 1088×1088 JPG，不为转换文件格式或边长再次调用模型。每张输出约 ¥0.12，参考图输入免费。单张输出最多 10 张同一商品的参考图。勿把不同款式放进同一请求。单图多角度用 `--input 原图 参考图 --bundle --out 候选.png`，或计划行的 `input` 数组。第一个文件是要交付的原片。
 - 仅明确指定时用 `--model 5.5`。一张参考图和一张 1600 方图预计 ¥0.18，2048 方图约 ¥0.28。每增加一张参考图增加 ¥0.05。计划行可显式指定 `model`。核对 4.0 旧计划时按实际回执补回原模型，切勿仅因默认值变化重复提交。
 - 用户明确要比较时，同一原片建两行，分别填 `"model":"5.5"` 与 `"model":"flash"`，其他条件相同。两款各出一张 1600 方图约 ¥0.30。只在用户明确要求对比时使用 `cutout --direct --compare`。只问价用 `quote --compare`。
 - 透明输出使用 `--background transparent --output-format png`。要透明素材就核验真实通道和局部残片，不给模型同时要求白色背景。只做白底用默认不透明。Flash 透明模式只接受一张实际含透明像素的参考图。普通照片要透明时先说明限制，用户明确选择后才改用 5.5。`--flatten-white` 只生成辅助图，仍要收尾核验。
@@ -57,7 +57,7 @@
 1. 用 `finish` 只读核对私有账本、所有输入和输出。`--` 后重复同一生成选择参数，去掉 `--direct`、执行确认、预算及覆盖开关。`--` 前为本次排版规格，精修候选目录与最终结果必须分开。
 
 ```sh
-"$PY" -B scripts/ecommerce.py finish --out "$WORK/refined" --sizes 1088,1600 -- \
+"$PY" -B scripts/ecommerce.py finish --out "$WORK/refined" -- \
   --plan "$WORK/plan.jsonl" --meta "$WORK/repair.jsonl" --skip-existing --retries 0
 ```
 

@@ -54,7 +54,7 @@
 "$PY" -B scripts/ecommerce.py advance --batch "$BATCH" --decisions "$FORM"
 ```
 
-- 通过后按原计划进入同组下一轮，最多 4 张新图，`--workers 1` 可在首次处理时降至每次一张。新组重新先验一张。每轮都要使用新表。最终 `delivery_ready=true` 才能交付最终目录。有打包要求再核验 `zip_checked=true`。
+- 通过后按原计划进入同组下一轮，最多 4 张新图，`--workers 1` 可在首次处理时降至每次一张。新组重新先验一张。每轮都要使用新表。最终 `delivery_ready=true` 时，核对 `delivery_count` 与原图位置数相符（指定多规格时按实际规格核对），直接给出 `delivery_dirs` 里的成品目录。默认仅 `white/1088`，每个位置一张 1088×1088 JPG。不得混入各轮候选和复核材料。有打包要求再核验 `zip_checked=true`。
 - `batch_paused` 时不继续收费，保留 `passed_parts` 和本轮通过项。只剩待查项就看清后补本轮表。已退回的旧图不能改填通过。记录 `not_started_ids`，未经处理的图片与返工件分开。只查状态不要执行 `advance`。若有 `partial` 或超时，先核对 `ark pending` 和回执，禁止重发。
 - 已退回时停止这一批的后续执行。保留已生成件，核清问题，用户要求继续时仅取确实未提交的原片重新 `inspect --input`，修订分组并重新验样。已付费的图按下节处理。拆分后的总预算仍跨组累计。
 
@@ -68,7 +68,7 @@
 "$PY" -B scripts/ecommerce.py local --input "$ORIGINAL" --candidate "$CANDIDATE" --out "$OLD"
 ```
 
-`recover` 按原片内容查找，提示词、模型、文件名变化时也先查旧结果。`needs_selection` 中缺少、冲突、待核的候选分别查证，不得用重新生成来补记录。无本机回执就回到原设备或配对已有文件。只有情况说明而无文件时，不能声称看过、实扣或确定返工数。
+`recover` 默认从旧底稿在本地导出 1088×1088 JPG。旧图仅换规格也要检查新文件，保留已记录的退回问题。`recover` 按原片内容查找，提示词、模型、文件名变化时也先查旧结果。`needs_selection` 中缺少、冲突、待核的候选分别查证，不得用重新生成来补记录。无本机回执就回到原设备或配对已有文件。只有情况说明而无文件时，不能声称看过、实扣或确定返工数。
 
 如未取得表，先运行 `review --out "$OLD"`。使用返回的 `template` 或 `recover` 的 `review.template`，按上述方式逐张比对、必要时用 `detail`，填写本次表。恢复的旧版清理图须查原标位，逐件放大后才能通过。核查无字标、金属牌、边缘残物以及涂抹痕迹。
 

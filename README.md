@@ -221,7 +221,7 @@ codex plugin add xiangrui-taskboard@vantasma-codex
 
 | Skill | 用途 | 详情 |
 |---|---|---|
-| `ecommerce-artwork` | **电商美工**　全品类抠图，去除外物、无字缝标、金属铭牌、品牌和吊牌。发图说“美化”即可。批量按场景先验样，逐张核实，保留合格图，在线默认 Seedream 5.0 Flash，直接处理会按需上传计费，明确问价才报价。独立 MIT，允许商用 | [安装与用法](skills/内容设计/ecommerce-artwork/README.md) |
+| `ecommerce-artwork` | **电商美工**　全品类抠图，去除外物、无字缝标、金属铭牌、品牌和吊牌。发图说“美化”即可，默认交付 1088×1088 JPG。批量按场景先验样，逐张核实，保留合格图，在线默认 Seedream 5.0 Flash，直接处理会按需上传计费，明确问价才报价。独立 MIT，允许商用 | [安装与用法](skills/内容设计/ecommerce-artwork/README.md) |
 | `xiangrui-video` | **知识视频产线**：丢一个主题或公众号链接 → 60-90s 竖屏知识科普成片（配音/字幕/CSS动画逐帧录制/封面全自动），品牌框架可换皮 | [README](skills/内容设计/xiangrui-video/README.md) |
 | `wechat-editorial` | **公众号排版 v3**：Markdown / Obsidian 一键转可粘贴的公众号 HTML，支持 base64 图片、翠绿卡片风、品牌动态尾卡和自动合规校验 | [README](skills/内容设计/wechat-editorial/README.md) |
 | `group-daily` | **群日报**：一个微信群一天的聊天 → 杂志风 HTML + PNG（依赖 [vchat CLI](cli/vchat)） | [README](skills/内容设计/group-daily/README.md) |
@@ -230,7 +230,7 @@ codex plugin add xiangrui-taskboard@vantasma-codex
 
 把下面这段发给本机 Agent 安装电商美工。装好后附商品原图说“美化”即可。缺少密钥时，支持弹窗的本机桌面会显示隐藏输入框。
 
-> 请从 https://github.com/xiangruiai/xiangruiai-toolkit 的 main 分支只安装或升级 `skills/内容设计/ecommerce-artwork`「电商美工」。用它的 install.py 安装到当前本机 Agent，升级前备份已有版本。核实版本和技能识别情况。缺少火山方舟 API Key 时用本机隐藏输入框填写，已有配置直接复用。不要让我把密钥发到聊天。以后我发商品图说“美化”就直接做，普通单图用 quick，整块去掉标签和标牌，批量先看图分组、每组验一张再继续，已生成图先逐张核实，禁止自动重做。允许按需将指定图片发给火山方舟用 Seedream 5.0 Flash 计费处理。只有我明确问价时才先报价。这次只安装自检，不上传图片。
+> 请从 https://github.com/xiangruiai/xiangruiai-toolkit 的 main 分支只安装或升级 `skills/内容设计/ecommerce-artwork`「电商美工」。用它的 install.py 安装到当前本机 Agent，升级前备份已有版本。核实版本和技能识别情况。缺少火山方舟 API Key 时用本机隐藏输入框填写，已有配置直接复用。不要让我把密钥发到聊天。以后我发商品图说“美化”就直接做，普通单图用 quick，整块去掉标签和标牌，核对后每张直接交一份 1088×1088 JPG，批量先看图分组、每组验一张再继续，已生成图先逐张核实，禁止自动重做。允许按需将指定图片发给火山方舟用 Seedream 5.0 Flash 计费处理。只有我明确问价时才先报价。这次只安装自检，不上传图片。
 
 ### 📊 数据抓取
 

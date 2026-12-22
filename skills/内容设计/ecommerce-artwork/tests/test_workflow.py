@@ -86,7 +86,7 @@ class Workflow(unittest.TestCase):
         doc["data"][0].update(b64_json=base64.b64encode(blob).decode(), background=body["background"])
         return FakeHTTPResponse(json.dumps(doc).encode())
 
-    def test_quick_one_proof_matches_largest_png_then_only_delivers_verified_files(self):
+    def test_quick_proof_uses_delivered_1088_jpeg_without_a_second_encode(self):
         raw = self.image("配件.png", background="tan")
         args = ["quick", "--direct", "--input", raw, "--issue", "external", "--pair"]
         with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post, \
@@ -106,9 +106,16 @@ class Workflow(unittest.TestCase):
             self.assertNotIn("expect", r)
             self.assertIn("数量", r["check"])
             page = Path(r["comparison"])
-            largest = next((self.out / "white/1600").glob("*.png"))
+            largest = next((self.out / "white/1088").glob("*.jpg"))
+            self.assertEqual((r["sizes"], r["white_format"]), ([1088], "jpg"))
+            self.assertEqual([p for p in (self.out / "white").rglob("*") if p.is_file()], [largest])
+            self.assertEqual(sent["size"], "1600x1600")
+            self.assertEqual(sent["output_format"], "png")
+            self.assertEqual(sent["model"], arkgen.FLASH_MODEL)
             with Image.open(page) as sheet, Image.open(largest) as final, Image.open(raw) as orig:
                 self.assertEqual(sheet.format, "PNG")
+                self.assertEqual((final.format, final.size, final.mode), ("JPEG", (1088, 1088), "RGB"))
+                self.assertEqual(final.getpixel((0, 0)), (255, 255, 255))
                 self.assertEqual(sheet.size, (orig.width + 12 + final.width, final.height))
                 self.assertEqual(sheet.crop((orig.width + 12, 0, *sheet.size)).tobytes(), final.tobytes())
                 y = (sheet.height - orig.height) // 2
@@ -118,10 +125,32 @@ class Workflow(unittest.TestCase):
             self.assertNotIn("files", audit)
             verified = self.cli("audit", "--out", self.out, "--reviewed")
             self.assertTrue(verified["delivery_ready"])
-            self.assertEqual(verified["files"], [str(largest), str(next((self.out / "white/1088").glob("*.png")))])
+            self.assertEqual(verified["files"], [str(largest)])
             again = self.cli(*args, "--out", self.root / "reuse", "--max-cost-cny", ".01")
             self.assertEqual((again["requests"], again["reused"]), (0, 1))
             self.assertFalse(again["delivery_ready"])
+            post.assert_called_once()
+
+    def test_quick_white_source_with_tab_and_props_needs_one_edit_then_delivers_only_jpeg(self):
+        raw = self.image("浅色格纹.png", background="white")
+        remove = "左边的黑包及金扣、右下的手表、白外套、沙发边、米色空白布标和金色金属牌"
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
+            result = self.cli("quick", "--direct", "--input", raw, "--out", self.out,
+                              "--subject", "一条格纹围巾", "--issue", "tag", "--issue", "external",
+                              "--remove", remove, "--keep", "原格纹、黑色流苏和摆法")
+            self.assertEqual(result["detail_required"], 1)
+            self.assertIn(remove, json.loads(post.call_args.args[0].data)["prompt"])
+            blocked = self.cli("audit", "--out", self.out, "--reviewed", expected=2)
+            self.assertFalse(blocked["delivery_ready"])
+            self.assertNotIn("files", blocked)
+            self.assertNotIn("delivery_dirs", blocked)
+            self.cli("detail", "--out", self.out, "--id", 1, "--source-box", "45,80,30,30",
+                     "--box", "191,340,127,127")
+            accepted = self.cli("audit", "--out", self.out, "--reviewed")
+            self.assertTrue(accepted["delivery_ready"])
+            self.assertEqual(accepted["delivery_count"], 1)
+            self.assertEqual(accepted["files"], [str(self.out / "white/1088/浅色格纹.jpg")])
+            self.assertEqual(accepted["delivery_dirs"], [str(self.out / "white/1088")])
             post.assert_called_once()
 
     def test_quick_rejects_unscoped_or_advanced_inputs_before_processing(self):
@@ -172,7 +201,8 @@ class Workflow(unittest.TestCase):
 
         with patch.object(ecommerce.importlib, "import_module", side_effect=record):
             ok = self.cli("audit", "--out", self.out, "--reviewed")
-            self.assertEqual(len(ok["files"]), 2)
+            self.assertEqual(len(ok["files"]), 1)
+            self.assertTrue(ok["files"][0].endswith(".jpg"))
             src.write_bytes(b"changed")
             bad = self.cli("audit", "--out", self.out, "--reviewed", expected=2)
             self.assertFalse(bad["complete"])
@@ -290,7 +320,8 @@ class Workflow(unittest.TestCase):
                 if count == 1:
                     self.assertEqual((post.call_count, r["requests"], r["new_cost_cny"]), (5, 4, .48))
             self.assertTrue(r["delivery_ready"])
-        self.assertEqual({f.name for f in files}, {s.name for s in (self.out / "white" / "256").iterdir()})
+        self.assertEqual({f.with_suffix(".jpg").name for f in files},
+                         {s.name for s in (self.out / "white" / "256").iterdir()})
         self.assertTrue(self.cli("audit", "--out", self.out, "--reviewed")["delivery_ready"])
 
     def test_direct_uses_clean_local_files_and_keeps_untrusted_marks_for_detail(self):
@@ -627,7 +658,7 @@ class Workflow(unittest.TestCase):
         auth = ["--max-cost-cny", ".12", "--expect", quote["expect"], "--confirmed"]
         with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
             for change in (["--count", 3], ["--standard", "preserve"], ["--no-originals"],
-                           ["--jpg"], ["--model", "5.5"]):
+                           ["--format", "both"], ["--format", "png"], ["--model", "5.5"]):
                 with self.assertRaises((ValueError, arkgen.ArkError)):
                     self.cmd("cutout", *args, *change, *auth)
             self.assertFalse(self.out.exists())
@@ -726,7 +757,8 @@ class Workflow(unittest.TestCase):
                           "--out", self.out, "--count", 2)
         self.assertEqual(result["results"]["total"], 4)
         self.assertTrue(result["results"]["complete"], result)
-        self.assertEqual(len(list((self.out / "white").rglob("*.png"))), 4)
+        self.assertEqual(len(list((self.out / "white").rglob("*.jpg"))), 4)
+        self.assertFalse(list((self.out / "white").rglob("*.png")))
         self.assertEqual(len(list((self.out / "originals").rglob("*.*"))), 4)
         pack = self.root / "成品.zip"
         no = self.cli("audit", "--out", self.out, "--pack", pack, expected=2)
@@ -737,11 +769,11 @@ class Workflow(unittest.TestCase):
         doc = self.cli("audit", "--out", self.out, "--reviewed", "--pack", pack)
         self.assertTrue(doc["zip_checked"])
         with zipfile.ZipFile(pack) as z:
-            self.assertEqual(len(z.namelist()), 6)
-            self.assertTrue(all(n.startswith(("white/", "alpha/")) for n in z.namelist()))
+            self.assertEqual(len(z.namelist()), 4)
+            self.assertTrue(all(n.startswith("white/") and n.endswith(".jpg") for n in z.namelist()))
         pack = self.root / "备份.zip"
         checked = self.cli("audit", "--out", self.out, "--reviewed", "--pack", pack, "--include-originals")
-        self.assertEqual(checked["packed_files"], 10)
+        self.assertEqual(checked["packed_files"], 8)
         self.assertTrue(checked["delivery_ready"])
         self.image("追加.png")
         self.assertFalse(self.cli("audit", "--out", self.out, "--reviewed", expected=2)["complete"])
@@ -751,7 +783,7 @@ class Workflow(unittest.TestCase):
         self.cmd("local", "--input", src, "--sizes", "256", "--out", self.out)
         pack = self.root / "not-ready.zip"
         args = ["audit", "--out", self.out, "--reviewed", "--pack", pack]
-        for path in (src, self.out / "manifest.json", next((self.out / "white").rglob("*.png"))):
+        for path in (src, self.out / "manifest.json", next((self.out / "white").rglob("*.jpg"))):
             data = path.read_bytes()
             path.write_bytes(b"{}")
             self.cli(*args, expected=2)
@@ -900,6 +932,8 @@ class Workflow(unittest.TestCase):
         with patch.dict(os.environ, {"ARK_API_KEY": ""}):
             Path(os.environ["ECOMMERCE_ARK_KEY_FILE"]).write_text("{}")
             setup = self.cli("setup")
+            self.assertEqual(setup["default_delivery"], {"sizes": [1088], "white_format": "jpg", "quality": 95})
+            self.assertEqual(setup["ark_api"]["default_size"], "1600x1600")
             self.assertFalse(setup["ark_api"]["configured"])
             self.assertFalse(setup["key_configured"])
             self.assertIn("API Key", setup["next"])

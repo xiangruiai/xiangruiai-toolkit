@@ -116,6 +116,14 @@ def _inventory(args, rows):
         raise ValueError("相对初次预检存在缺图、新增、路径或内容变动。请核对原片，未提交。")
 
 
+def delivery_options(args):
+    # Generation dimensions and the public image files are deliberately
+    # independent. Never upload again to change the file type or square size.
+    return dict(sizes=sizes_for(args), jpg=args.white_format in ("jpg", "both"),
+                jpg_only=args.white_format == "jpg",
+                white_only=not getattr(args, "transparent", False))
+
+
 def _output_options(args, rows):
     if args.count is not None and args.count < 1:
         raise ValueError("商品件数必须为正整数。")
@@ -124,8 +132,8 @@ def _output_options(args, rows):
     if getattr(args, "folder", None) or getattr(args, "desktop_folder", None):
         root = Path(rows[0]["path"]).parents[len(Path(rows[0]["name"]).parts) - 1]
         source_scope = {"folder": str(root), "recursive": args.recursive}
-    return dict(sizes=sizes_for(args), jpg=args.jpg, originals=include,
-                white_only=args.white_only, count=args.count, keep=args.keep, source_scope=source_scope)
+    return dict(delivery_options(args), originals=include, count=args.count, keep=args.keep,
+                source_scope=source_scope)
 
 
 def _space(out, rows, options):
@@ -164,7 +172,7 @@ def combine(args, work):
     _inventory(args, rows)
     target = delivery.reserve(args.out, scope, work.parent)
     wanted = {row["path"]: row["sha256"] for row in rows}
-    selected, sizes, jpg = {}, None, None
+    selected, sizes, jpg, white_format = {}, None, None, None
     for part in args.parts:
         part = part.expanduser().resolve()
         if part in target.parents or target in part.parents:
@@ -172,7 +180,8 @@ def combine(args, work):
         anchor, manifest = delivery.load(part, work)
         if sizes is None:
             sizes, jpg = manifest["sizes"], manifest["jpg"]
-        if sizes != manifest["sizes"] or jpg != manifest["jpg"]:
+            white_format = delivery.white_format(manifest)
+        if sizes != manifest["sizes"] or white_format != delivery.white_format(manifest):
             raise ValueError("各组交付规格不一致，请按相同尺寸和格式本地导出。")
         decisions = delivery.review_status(part, work, manifest)
         for source, item in zip(anchor["sources"], manifest["items"]):
@@ -197,7 +206,8 @@ def combine(args, work):
                 "missing_count": len(missing), "delivery_ready": False, "next": "先补齐缺件，未创建合并目录。"}
     _open_target(target, rows, {"originals": args.originals})
     summary = delivery.combined(target, rows, work, selected, sizes, jpg, args.originals,
-                                {"folder": str(scope), "recursive": args.recursive})
+                                {"folder": str(scope), "recursive": args.recursive},
+                                jpg_only=white_format == "jpg")
     checked = delivery.audit(target, work)
     return {**checked, "results": summary, "new_cost_cny": "0.00"}
 
@@ -421,6 +431,7 @@ def process(args, work):
             return result
         return {"status": result["status"], "delivery_ready": False, "manual_review_required": True,
                 "out": result["out"], "comparison": summary["comparison"],
+                "sizes": result["sizes"], "white_format": summary["white_format"],
                 "check": summary["single_check"], "detail_required": summary["detail_required"],
                 "expected_count": args.count, "network": result["network"], "images_sent": result["images_sent"],
                 "requests": result.get("requests", 0), "generated": result.get("generated", 0),
@@ -460,6 +471,7 @@ def _process(args, work):
     summary = dict(requested=len(rows), unique_images=len({r["sha256"] for r in rows}),
                    local=len(rows) - len(required), by_kind=dict(Counter(r["kind"] for r in rows)),
                    standard=args.standard, expected_count=args.count, sizes=opts["sizes"],
+                   white_format=args.white_format,
                    network=False, images_sent=0, out=str(target), new_cost_cny="0.00")
     if required:
         params, selection = _plan(args, rows, target, work, opts)
