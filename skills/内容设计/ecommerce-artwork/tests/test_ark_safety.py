@@ -388,18 +388,21 @@ class Preflight(Safety):
                 p = arkgen.build_prompt(category)
                 self.assertIn(category, p)
                 for term in ("Remove all text", "brand lettering", "printed text", "pseudo-characters",
-                             "sewn labels", "care labels", "borders and stitching", "same material",
+                             "Remove sewn labels", "care labels", "metal nameplates", "same material",
                              "external hangtags", "price cards", "solely to attach those tags",
                              "decorative beads", "non-text graphics", "exact product count", "camera angle",
                              "text-free emblems", "graphic trademarks", "brand-only patches",
                              "detachable component", "positions", "original colors", "texture"):
                     self.assertIn(term, p)
                 self.assertNotIn("preserve all original text", p)
+                self.assertNotIn("Keep sewn labels", p)
                 self.assertNotIn("fringe", p)
         q = self.dry(self.argv + ["--model", "5.5", "--keep", "both slippers and their embroidered bear motifs",
-                                  "--background", "transparent"])
+                                  "--remove", "unrelated white coat", "--background", "transparent"])
         self.assertIn("embroidered bear motifs", q["prompt"])
-        self.assertNotIn("white", q["prompt"].lower())
+        self.assertIn("unrelated white coat", q["prompt"])
+        self.assertNotIn("white background", q["prompt"].lower())
+        self.assertNotIn("#ffffff", q["prompt"].lower())
         self.assertIn("transparent", q["prompt"])
 
     def test_plan_cannot_bypass_flat_lay_or_corner_requirements(self):
@@ -451,7 +454,8 @@ class Recovery(Safety):
         self.run_json(self.argv + self.ticket(), 2)
         item = self.run_json(["pending"])["items"][0]
         self.assertEqual(item["provider_request_id"], "receipt-12345")
-        other = self.argv + ["--extra", "another", "--out", str(self.tmp / "other.png")]
+        # A pending source blocks every prompt. Use a different source for the second failure.
+        other = self.argv + ["--input", str(self.src2), "--extra", "another", "--out", str(self.tmp / "other.png")]
         failure = response({"data": []})
         failure.headers = {"X-Request-Id": self.key}
         self.network.side_effect = [failure]
@@ -463,6 +467,8 @@ class Recovery(Safety):
                  http_error(429, {"error": {"message": "uncertain"}}),
                  FakeHTTPResponse(b"oops"), response({"data": [], "message": self.key})]
         for index, error in enumerate(cases):
+            # Each simulated network failure needs a distinct unbilled original.
+            self.src.write_bytes(image_bytes(64 + index, 64, "JPEG"))
             argv = self.argv + ["--extra", str(index), "--out", str(self.tmp / f"unknown-{index}.png"),
                                 "--retries", "3", "--meta", str(self.meta)]
             self.network.side_effect = [error, response()]
@@ -599,6 +605,7 @@ class ReceiptValidation(Safety):
                      dict(base, model="another-model")])
         self.network.side_effect = [response(doc) for doc in docs]
         for i in range(len(docs)):
+            self.src.write_bytes(image_bytes(64 + i, 64, "JPEG"))
             dest = self.tmp / f"invalid-{i}.png"
             argv = self.argv + ["--out", str(dest), "--extra", str(i)]
             result = self.run_json(argv + self.ticket(argv), 2)
@@ -625,7 +632,11 @@ class ReceiptValidation(Safety):
         self.run_json(argv + ["--skip-existing"], 2)
         other = self.tmp / "another.png"
         new_argv = argv + ["--out", str(other)]
-        q = self.dry(new_argv)
+        stale = self.dry(new_argv, 2)
+        self.assertIn("recover", stale["error"])
+        self.assertNotIn("expect", stale)
+        # Only an explicitly requested new purchase can even be quoted.
+        q = self.dry(new_argv + ["--allow-repeat"])
         self.assertEqual((q["reused"], q["to_generate"]), (0, 1))
         self.run_json(new_argv, 2)
         self.assertFalse(other.exists())

@@ -2,23 +2,23 @@
 
 ## 先看原图，按需要改动的部位下指令
 
-仅用火山方舟 Seedream 5.5 和 Seedream 5.0 Flash。`cutout` 已包含一次编辑和本地收尾。逐张要求不同时用本页的 `refine` 和 `finish`。看清商品、数量、形状、颜色、角度、面料、配套件、需去除的外物和位置。手脚或道具遮住实物时，先取同款同色可核实的原片。缺少依据就把该图列为待补，不能要求模型脑补。
+仅用火山方舟 Seedream 5.5 和 Seedream 5.0 Flash。`cutout` 已包含一次编辑和本地收尾。多图先用[分组处理](batches.md)。高级单图或核对旧计划时用本页的 `refine` 和 `finish`。看清商品、数量、形状、颜色、角度、面料、配套件、需去除的外物和位置。手脚或道具遮住实物时，先取同款同色可核实的原片。缺少依据就把该图列为待补，不能要求模型脑补。
 
 | 观察到的细节 | 应怎样写 |
 | --- | --- |
 | 商标、无字图标、贴纸、独立品牌章、压印 | 逐处列出去掉的品牌标识，续接原材质。保留功能件。 |
-| 织标、洗水标 | 留标体、边框、针脚和织纹，清掉字和商标。 |
+| 织标、洗水标、金属标牌 | 米色或同色无字缝标、织标、洗水标、尺码标和金色铭牌整块移除，去净专用底座、针脚、阴影。跨边处补白，内部补齐纹理。 |
 | 吊牌、纸卡、标签扣 | 外挂卡全部去掉，包括错叠的多层纸卡、露出的小角、底卡、仅用于挂牌的绳珠和投影。跨轮廓时按原纹理和实物边缘处理。 |
 | 角标与包装 | 去掉火焰、星光、整块促销图形及光影、一次性束带。保留真实装饰和功能绑带。原先折叠的仍然折叠。 |
 | 杯、瓶、包、首饰、数码 | 指明真实配件、把手、孔隙、五金、反光和非品牌装饰。手握物品时写清移除手及其反射色偏，保留材质光泽，区分真实腕绳和吊牌绳。 |
-| 围巾、披肩、带穗纺织品 | 只有真正有流苏时才传 `--fringe "fringe"`。比对格子走向、渐变、折叠、流苏根数与尖端。保留原有深色纱线、交叉线头和去字布标，沿纸卡孔眼确认专用挂绳。 |
+| 围巾、披肩、带穗纺织品 | 在售主体明确为围巾时逐项列出所见外物，如黑包连金扣、手表、白色外套、座椅或沙发。比对格纹、渐变、折叠和流苏尖端。仅有真实流苏时传 `--fringe "fringe"`，保留原有深色纱线，去掉标签及其专用挂绳。 |
 | 多件套、成对商品 | 固定实物数量、相对位置和每件角度。非品牌图案要保留。不同配色各用自己的原图。 |
 
-单张常规美化走 `quick`，不需要逐图计划或九宫格。明确要求逐区检查时才用 `--zones`，使用[九宫格位置](commands.md)登记必查区域。默认 `--view original` 保持摆法。只有用户明确要求改为平铺才用 `--view flat-lay`，传 `--input 原片 同款展开参考 --bundle`。每行计划可用 `"view":"flat-lay"` 和 `"input":["原片路径","同款同色平铺参考路径"]`。脚本检查参考图存在且不同，款式和颜色由 Agent 对照确认。
+单张常规美化走 `quick`，不需要逐图计划或九宫格。发现标位需放大，指定逐区检查用 `--zones`，使用[九宫格位置](commands.md)登记必查区域。默认 `--view original` 保持摆法。只有用户明确要求改为平铺才用 `--view flat-lay`，传 `--input 原片 同款展开参考 --bundle`。每行计划可用 `"view":"flat-lay"` 和 `"input":["原片路径","同款同色平铺参考路径"]`。脚本检查参考图存在且不同，款式和颜色由 Agent 对照确认。
 
 默认 `--standard clean` 附加全品类零文字、零品牌、零挂牌规则，连无字品牌标识都去掉。用户明确保留原字原标时才切换 `--standard preserve`。`--label` 可以补充具体标位，`none` 不追加说明。`--prompt` 或 `--prompt-file` 提供自定义画面要求，脚本仍追加成品标准、构图和背景要求。检查各行的实际要求，避免“保留所有图案”与去掉指定商标冲突。不要在任何字段粘贴密钥或无关私人信息。
 
-## 单图和批量
+## 高级单图和已有计划
 
 `$PY` 为通过自检的解释器，`$WORK` 是原图目录外的私有工作区。明确要求处理时用 `--direct`，只上传用户指定的商品和参考原图。给了上限就加 `--max-cost-cny`。只有询价才把 `--direct` 换成 `--dry-run`，在本机估价，不提交。示例变量由 Agent 代填。
 
@@ -30,26 +30,19 @@
   --meta "$WORK/repair.jsonl" --retries 0 --direct
 ```
 
-整批使用 `--plan`，可用 JSONL、JSON 数组或 CSV。每行对应一个原图位置，内容和处理参数都相同的行自动合并请求。输入路径和行内 `out` 相对计划文件，命令行 `--out-dir` 和 `--meta` 相对当前工作目录。保持不同的输出路径。计划内只放这次真正需要精修的图，多条路线最后用 `combine` 对齐完整目录。不要用 `skip` 掩盖漏图。
+已有的 `--plan` 可用 JSONL、JSON 数组或 CSV，输入和行内 `out` 相对计划文件。新批次必须走 [inspect 和分组验样](batches.md)。高级 `refine --direct` 仅可有一个新增请求，同图明确对比除外。不能用拆单、`--allow-repeat` 或更换提示词绕过验样和防重复计费。已生成的图先 `recover` 或 `review`，逐项退回后按用户明确要求用 `cutout --repair-from` 单独修正。
+
+下面是单张高级计划的一行。`$WORK/plan.jsonl` 的实际路径、内容和标位需按图确认。
 
 ```jsonl
-{"input":"raw/A/01.jpg","out":"gen/A/01.png","subject":"one woven scarf","remove":"brand-only badge, price card and its fastener, sofa and bag","keep":"original plaid, seam around the woven label, exact folds and colours","fringe":"fringe"}
-{"input":"raw/C/01.jpg","out":"gen/C/01.png","subject":"one folded plaid shirt","zones":"bottom-left,top-right,center","remove":"entire flame badge, promo panel and packing band","keep":"collar, buttons, original folded pose and check alignment"}
-{"input":"raw/B/01.jpg","out":"gen/B/01.png","subject":"one shoulder bag","remove":"embossed brand symbol on buckle, shop tag and its cord, props","keep":"same clasp, handle, detachable strap, stitching and hardware"}
+{"input":"raw/A/01.jpg","out":"gen/A/01.png","subject":"one woven scarf","zones":"left,bottom-right","remove":"left blank fabric tab and its stitching, lower right gold plaque, price card, sofa and black bag with gold clasp","keep":"plaid alignment, exact folds and colours","fringe":"fringe"}
 ```
 
 ```sh
 "$PY" -B scripts/ecommerce.py refine --plan "$WORK/plan.jsonl" --meta "$WORK/repair.jsonl" --skip-existing --retries 0 --direct
 ```
 
-直接执行后接下方 `finish`，不重复调用生成。**明确要求先报价时**才看 `--dry-run` 返回的 `planned`、`to_generate`、`same_batch_duplicates`、`reused`、`skipped`、`price_breakdown`、`estimate.total_cny` 和样本。接受报价后的兼容执行命令如下。不要给总额 0 当成无限授权。
-
-```sh
-"$PY" -B scripts/ecommerce.py refine --plan "$WORK/plan.jsonl" --meta "$WORK/repair.jsonl" --skip-existing --retries 0 \
-  --confirmed --expect "$CODE" --max-cost-cny "$CAP_CNY"
-```
-
-没有待生成项、只有复用项时，去掉 `--dry-run` 即可按原计划核验并复制，不传旧确认码。收费预演码有效期一小时。参数、原图、参考图、计划、现有输出、回执或账户发生变化时，重新预演报价。预演时如果给了预算，执行时保持一致。`--allow-repeat` 仅用于明确同意为同一任务再次付费制作，与 `--direct` 互斥，不能绕过待核账单。原图或其他输出不准被覆盖。
+只问价时改用 `--dry-run`。接受报价后使用 `--confirmed --expect "$CODE" --max-cost-cny "$CAP"`。没有执行码时不得绕开限制。原片、计划、参考、预算、输出和账号须与报价时一致。无新增费用时按原计划核验并复用，不覆盖原图。
 
 ## 参数和价格
 

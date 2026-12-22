@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import time
 
+import briefs
 import delivery
 import arkgen
 from pictures import atomic, describe, digest, image_bytes, save_json, scan, secure_bytes, sha
@@ -151,7 +152,7 @@ def _finish(rows, out, work, opts, base):
                 "next": "保留原回执，核对后只补本地导出。"}
     return {**base, "status": "ready_for_review" if results["complete"] else "partial",
             "delivery_ready": False, "results": results,
-            "next": delivery.review_next(results["detail_required"])
+            "next": delivery.review_next(results["detail_required"], results.get("per_item_review", False))
                     if results["complete"] else "有缺件或预筛失败，检查 issues.csv。未打包。"}
 
 
@@ -173,7 +174,10 @@ def combine(args, work):
             sizes, jpg = manifest["sizes"], manifest["jpg"]
         if sizes != manifest["sizes"] or jpg != manifest["jpg"]:
             raise ValueError("各组交付规格不一致，请按相同尺寸和格式本地导出。")
+        decisions = delivery.review_status(part, work, manifest)
         for source, item in zip(anchor["sources"], manifest["items"]):
+            if decisions is not None and decisions[item["id"]] != "pass":
+                continue
             name = source["path"]
             if wanted.get(name) != source["sha256"]:
                 raise ValueError("含不属于本清单的原图或原图已被替换。")
@@ -269,9 +273,55 @@ def _stage(args, work):
     candidates = getattr(args, "candidate", None)
     if candidates and (len(candidates) != len(rows) or scope):
         raise ValueError("已有修图请用 --input 和 --candidate 按相同顺序逐张配对。")
+    brief = getattr(args, "brief", None)
+    repairs = getattr(args, "repair_from", None)
+    if brief and (args.compare or args.view != "original" or args.reference or args.subject or args.remove):
+        raise ValueError("使用分组时，主体、外物直接写在 --brief 中。展开、参考和双模型对照需单独处理。")
+    if repairs and (args.compare or args.standard != "clean" or args.view != "original"):
+        raise ValueError("返工仅适用本次明确指定的 clean 原摆法候选，禁止自动追加对照和展开。")
+    if args.action in {"cutout", "quote"} and not brief and len({r["sha256"] for r in rows}) > 1:
+        sheets = recognize.sheet_bundle(files, scope, work, rows)
+        return None, {"status": "needs_review", "network": False, "images_sent": 0, "requests": 0,
+                      "delivery_ready": False, "new_cost_cny": "0.00", "sheets": sheets,
+                      **briefs.template(work, rows),
+                      "next": "批量先目检全部编号，按场景写 --brief。每组先验一张，发现残留即停止后续收费。"}
+    groups = briefs.assign(brief, rows, args.standard) if brief else {}
+    rejected = briefs.repairs(repairs, rows, work) if repairs else {}
     for i, row in enumerate(rows):
+        options = args
+        group = groups.get(row["index"])
+        prior = rejected.get(row["index"])
+        if group or prior:
+            from copy import copy
+            options = copy(args)
+            if group:
+                remove = group["props"] + (group["tags"] if args.standard == "clean" else [])
+                options.remove = "、".join(remove)
+                options.keep = "、".join(filter(None, [args.keep, group["keep"]]))
+                options.subject = group["subject"]
+                options.zones = ",".join(filter(None, [args.zones, group.get("zones")]))
+                row.update(group=group["group"], sample=group["sample"],
+                           tag_check=bool(group["tags"]) and args.standard == "clean",
+                           fringe=group.get("fringe"),
+                           extra=group.get("extra"))
+                if row["extra"]:
+                    options.extra = row["extra"]
+                if ("external" in args.issue and not group["props"]) or (
+                        args.standard == "clean" and "tag" in args.issue and not group["tags"]):
+                    raise ValueError("所声明的外物或标签还没有列明，请把具体物件和位置写到对应分组。")
+            if prior:
+                if not prior["master_sha256"]:
+                    raise ValueError("缺少原候选的核验记录，先恢复已有图。")
+                row.update(repair_master=prior["master_sha256"], tag_check=True)
+                options.subject = options.subject or prior.get("subject")
+                options.remove = "、".join(filter(None, (options.remove, prior["remove"], prior["reason"])))
+                options.keep = options.keep or prior["keep"]
+        if options.standard == "clean" and ("tag" in options.issue or getattr(options, "label", None)):
+            row["tag_check"] = True
+        row.update(subject=getattr(options, "subject", None), remove=getattr(options, "remove", None),
+                   keep=options.keep)
         try:
-            _choose(row, args, work, candidates[i].expanduser() if candidates else None)
+            _choose(row, options, work, candidates[i].expanduser() if candidates else None)
         except (ValueError, OSError) as exc:
             raise ValueError(f"{row['name']} 预检失败。{exc}") from None
     return rows, destination(args, files[0], scope, work.parent)
@@ -310,7 +360,18 @@ def _plan(args, rows, target, work, opts):
             continue
         for j, model in enumerate(models, 1):
             sources = [row["path"]] + [item["path"] for item in row.get("additional", [])]
-            plans.append(dict(job, model=model, input=sources, out=f"generated/{i:05d}-{j}.png"))
+            item = dict(job, model=model, input=sources, out=f"generated/{i:05d}-{j}.png")
+            if row.get("subject"):
+                item["subject"] = row["subject"] + (f" (keep exactly {args.count} main items)" if args.count else "")
+            for attr in ("keep", "remove", "fringe"):
+                if row.get(attr):
+                    item[attr] = row[attr]
+            if row.get("extra"):
+                item["extra"] = " ".join(filter(None, (item.get("extra"), row["extra"])))
+            item["zones"] = ",".join(row["zones"])
+            plans.append(item)
+    if key and len(key) >= 8 and key in json.dumps(plans, ensure_ascii=False):
+        raise ValueError("请勿把凭据写入分组或图片要求。")
     blob = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in plans).encode()
     plan = folder / "plan.jsonl"
     if not plan.exists():
@@ -328,8 +389,9 @@ def _plan(args, rows, target, work, opts):
     return params, (sha(blob), selected)
 
 
-def _generate(params, selection):
-    return arkgen.cmd_generate(arkgen.build_parser().parse_args(["generate", *params]), selection=selection)
+def _generate(params, selection, batch=None, repairs=None):
+    return arkgen.cmd_generate(arkgen.build_parser().parse_args(["generate", *params]),
+                               selection=selection, batch=batch, repairs=repairs)
 
 
 def _attach(row, line):
@@ -355,17 +417,19 @@ def process(args, work):
     if args.action == "quick" and result.get("status") == "ready_for_review":
         # Only one file to open. Keep all evidence on disk. Never self-certify.
         summary = result["results"]
-        if summary["detail_required"] or not summary.get("single_check"):
+        if not summary.get("single_check"):
             return result
         return {"status": result["status"], "delivery_ready": False, "manual_review_required": True,
                 "out": result["out"], "comparison": summary["comparison"],
-                "check": summary["single_check"], "detail_required": 0,
+                "check": summary["single_check"], "detail_required": summary["detail_required"],
                 "expected_count": args.count, "network": result["network"], "images_sent": result["images_sent"],
                 "requests": result.get("requests", 0), "generated": result.get("generated", 0),
                 "reused": result.get("reused", 0) + result.get("skipped", 0), "local": result["local"],
                 "new_cost_cny": result["new_cost_cny"], "timing_s": result["timing_s"],
-                "next": "只打开 comparison。左原片，右为最大白底原尺寸。看清并核对通过后执行一次 audit --out 同一目录 --reviewed，"
-                        "用返回的 files 交付。未看图、疑点未排除或缺件时不可确认。"}
+                "next": ("打开 comparison，并用 detail 放大原标位。确认整块移除且纹理完整后再 audit --reviewed。"
+                         if summary["detail_required"] else
+                         "只打开 comparison。左原片，右为最大白底原尺寸。看清并核对通过后执行一次 audit --out 同一目录 --reviewed，"
+                         "用返回的 files 交付。未看图、疑点未排除或缺件时不可确认。")}
     return result
 
 
@@ -399,17 +463,24 @@ def _process(args, work):
                    network=False, images_sent=0, out=str(target), new_cost_cny="0.00")
     if required:
         params, selection = _plan(args, rows, target, work, opts)
+        batch = None
+        if getattr(args, "brief", None) and summary["unique_images"] > 1:
+            batch = {"rows": rows, "target": str(target), "options": opts, "params": params,
+                     "selection": selection, "summary": summary}
+        repairs = {i: r["repair_master"] for i, r in enumerate(required, 1) if r.get("repair_master")}
         if direct:
             auth = ["--direct"]
             if args.max_cost_cny is not None:
                 auth.extend(["--max-cost-cny", args.max_cost_cny])
         elif not confirmed:
             auth = []
-            quote = _generate(params + ["--dry-run"], selection)
+            quote = _generate(params + ["--dry-run"], selection, batch, repairs)
             paid = quote["to_generate"] > 0
             if args.action == "quote" or paid:
                 total = quote["estimate"]["total_cny"]
-                if args.action != "quote":
+                if quote.get("needs_brief"):
+                    next_step = quote["next"]
+                elif args.action != "quote":
                     next_step = "兼容预检，未提交。明确要求处理用 cutout --direct。明确询价才向用户报人民币。"
                 elif not paid:
                     next_step = "结果可复用，无需新增费用。"
@@ -431,7 +502,9 @@ def _process(args, work):
         # failure preserve the provider ledger, not an empty delivery marker.
         delivery.start(target)
         try:
-            result = _generate(params + auth, selection)
+            result = _generate(params + auth, selection, batch, repairs)
+            if result.get("batch"):
+                return result
             if result.get("status") == "needs_key":
                 return {**summary, **result, "delivery_ready": False}
             summary["_generation_s"] = result["elapsed_s"]
@@ -453,7 +526,7 @@ def _process(args, work):
                 _attach(row, line)
                 # Direct runs without flagged regions go straight to a
                 # full-image visual comparison. Never self-certify the result.
-                if direct and not row["zones"]:
+                if (direct or batch) and not row["zones"]:
                     row["full_review"] = True
             return _finish(rows, target, work, opts, summary)
         finally:

@@ -15,6 +15,7 @@ import zipfile
 from PIL import Image, ImageDraw
 
 import regions as review_regions
+import triage
 from pictures import atomic, canon, digest, image_bytes, on_white, opened, save_json, secure_bytes, sha
 
 DETAIL_ROUTES = {"refine", "external"}
@@ -22,15 +23,19 @@ DETAIL_ROUTES = {"refine", "external"}
 
 def _needs_detail(item):
     # Original manifests and third-party candidates retain the zoom check.
+    if item["standard"] == "clean" and item.get("tag_check"):
+        return True
     return bool(item.get("zones")) or (item["kind"] in DETAIL_ROUTES and
                                        not (item["kind"] == "refine" and item.get("full_review") is True))
 
 
-def review_next(detail_required):
-    step = ("先用 detail 核对所列区域，再目检。" if detail_required else
+def review_next(detail_required, per_item=False):
+    step = ("先用 detail 核对指定区域和标签位置，再目检。" if detail_required else
             "直接对照原图和最大白底图，清楚的部位不用重复放大。")
-    return (step + "按原片连接位置区分无字缝标与外挂纸卡、深色流苏与吊牌绳。"
-            "颜色或矩形外观不足以拒收。通过后一次 audit --reviewed 即可交付。")
+    final = ("用 review --decisions 逐图登记，未查项和退回项不可打包。" if per_item else
+             "目检通过后执行 audit --reviewed。")
+    return (step + "按原片核对外物。clean 图须整块去掉无字缝标、洗标、金属铭牌、吊牌和专用挂绳，"
+            "保留原流苏、功能件和普通装饰。" + final)
 
 
 def labels(rows):
@@ -188,7 +193,14 @@ def _quick_proof(out, item, row):
 
 
 def _single_check(item):
-    checks = ["数量、原摆法、配色、纹理和配件", "接触位置、边缘、文字、外挂吊牌和杂物"]
+    checks = ["数量、原摆法、配色、纹理和配件", "接触位置、边缘和残留外物"]
+    if item["standard"] == "clean":
+        checks.append("去净文字和品牌，整块去除无字缝标、洗标、金属铭牌、外挂吊牌和专用挂绳，保留原流苏、功能件和非品牌装饰")
+    for field, title in (("subject", "核对主体"), ("keep", "保留"), ("remove", "移除")):
+        if item.get(field):
+            checks.append(title + " " + item[field])
+    if item.get("tag_check") and item["standard"] == "clean":
+        checks.append("用 detail 核对原标签位置和修补处")
     # Explain advisory flags in the same response so the host need not parse
     # the manifest, guess from pixel regions, or automatically request zooms.
     follow_up = []
@@ -256,18 +268,21 @@ def _proof_pages(out, items, rows):
 def _csv_file(path, rows):
     buf = io.StringIO(newline="")
     writer = csv.writer(buf)
-    writer.writerow(["编号", "来源", "路线", "规范", "预期件数", "保留项", "预筛", "复核原因", "首张白底", "文件数", "摆法", "必查区域", "原图问题"])
+    writer.writerow(["编号", "来源", "路线", "规范", "预期件数", "保留项", "预筛", "复核原因", "首张白底",
+                     "文件数", "摆法", "必查区域", "原图问题", "商品主体", "移除项", "需放大标签"])
+
+    def cell(text):
+        if text.lstrip().startswith(("=", "+", "-", "@")) or text.startswith(("\t", "\r", "\n")):
+            return "'" + text
+        return text
+
     for item in rows:
-        name = item["source"]
-        if name.lstrip().startswith(("=", "+", "-", "@")) or name.startswith(("\t", "\r", "\n")):
-            name = "'" + name
         white = next((f["path"] for f in item["files"] if f["path"].startswith("white/")), "")
-        keep = item["keep"]
-        if keep.lstrip().startswith(("=", "+", "-", "@")) or keep.startswith(("\t", "\r", "\n")):
-            keep = "'" + keep
-        writer.writerow([item["id"], name, item["kind"], item["standard"], item["count"], keep, item["verdict"],
-                         " / ".join(item["reasons"]), white, len(item["files"]), item.get("view", "original"),
-                         " / ".join(item.get("zones", [])), " / ".join(item.get("declared_issues", []))])
+        writer.writerow([item["id"], cell(item["source"]), item["kind"], item["standard"], item["count"],
+                         cell(item["keep"]), item["verdict"], cell(" / ".join(item["reasons"])), white,
+                         len(item["files"]), item.get("view", "original"), " / ".join(item.get("zones", [])),
+                         " / ".join(item.get("declared_issues", [])), cell(item.get("subject") or ""),
+                         cell(item.get("remove") or ""), "是" if item.get("tag_check") else ""])
     atomic(path, buf.getvalue().encode("utf-8-sig"))
 
 
@@ -281,7 +296,9 @@ def build(out, rows, work, *, sizes, jpg=False, originals=False, white_only=Fals
     items, private_rows, memo = [], [], {}
     for i, (row, label) in enumerate(zip(rows, labels(rows)), 1):
         entry = {"id": i, "source": row["name"], "source_sha256": row["sha256"],
-                 "kind": row["kind"], "standard": row["standard"], "count": count, "keep": keep,
+                 "kind": row["kind"], "standard": row["standard"], "count": count,
+                 "subject": row.get("subject") or "", "keep": row.get("keep", keep) or "",
+                 "remove": row.get("remove") or "", "tag_check": bool(row.get("tag_check")),
                  "model": row.get("model"), "prompt_sha256": row.get("prompt_sha256"),
                  "full_review": row.get("full_review", False),
                  "master_sha256": row.get("master_sha256"),
@@ -359,10 +376,15 @@ def seal(out, work, items, private_rows, sizes, jpg, originals, source_scope):
                 "manual_review_required": True, "items": items}
     if proof_hash:
         manifest["comparison_sha256"] = proof_hash
+    else:
+        manifest["proofs"] = {p.name: sha(secure_bytes(p)) for p in sorted(review.glob("compare-*.jpg"))}
     save_json(out / "manifest.json", manifest)
     save_json(work / "deliveries" / (token + ".json"), {
         "target": str(out), "sources": private_rows, "scope": source_scope, "manifest_sha256": digest(manifest),
     })
+    for item in items:
+        if item["kind"] == "external":
+            triage.remember_candidate(work, item, token)
     first = next((entry for entry in items if entry["verdict"] != "fail"), {})
     first_paths = {}
     for prefix, key in (("white/", "white"), ("alpha/", "transparent"), ("alpha/master/", "master")):
@@ -378,6 +400,7 @@ def seal(out, work, items, private_rows, sizes, jpg, originals, source_scope):
             "proofs": str(review), "manifest": str(out / "manifest.json"), "checklist": str(out / "checklist.csv"),
             "issues": str(out / "issues.csv"), "manual_review_required": True,
             "detail_required": sum(_needs_detail(x) for x in items),
+            "review_id": token, "per_item_review": triage.required(manifest),
             "complete": not counts["fail"], "delivery_ready": False}
 
 
@@ -385,13 +408,15 @@ def start(out):
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     atomic(out / ".ecommerce-output", secrets.token_hex(16).encode("ascii"))
 
-def _checked_path(out, record):
+def _checked_path(out, record, *, decode=True):
     rel = Path(record["path"])
     path = out / rel
     if (rel.is_absolute() or ".." in rel.parts or out not in path.resolve().parents
             or path.resolve() != path or rel.parts[0] not in {"white", "alpha", "originals"}):
         raise ValueError("成品路径异常。")
     data = secure_bytes(path, record["sha256"])
+    if not decode:
+        return path  # Exact bytes of a previously decoded, sealed image.
     im, fmt, _ = opened(data, rel.suffix)
     if im.size != (record["width"], record["height"]) or fmt != record["format"]:
         raise ValueError("成品尺寸或格式变化。")
@@ -424,27 +449,30 @@ def load(out, work):
         raise ValueError("当前目录没有有效的处理记录。")
     anchor = json.loads((work / "deliveries" / (token + ".json")).read_bytes())
     manifest = json.loads((out / "manifest.json").read_bytes())
-    if (anchor["target"] != str(out) or digest(manifest) != anchor["manifest_sha256"]
-            or len(anchor["sources"]) != len(manifest["items"]) or not anchor["sources"]):
+    if (anchor["target"] != str(out) or token != manifest["id"] or digest(manifest) != anchor["manifest_sha256"]
+            or manifest["total"] != len(manifest["items"]) or not anchor["sources"]
+            or len(anchor["sources"]) != manifest["total"]
+            or any(i["id"] != n or i["source_sha256"] != src["sha256"]
+                   for n, (i, src) in enumerate(zip(manifest["items"], anchor["sources"]), 1))):
         raise ValueError("目录、原始清单或交付清单发生变化。")
     return anchor, manifest
 
 
-def audit(out, work, reviewed=False, pack=None, include_originals=False, marks=False):
-    out = out.expanduser().resolve()
-    anchor, manifest = load(out, work)
+def _checks(out, work, anchor, manifest, marks=False, *, decode=True):
+    """Return the full technical findings. Truncate only after checking visual decisions."""
     token = manifest["id"]
-    if include_originals and (not manifest["originals"] or not pack):
-        raise ValueError("原片打包需要 --pack 及已导出的完整原图副本。")
     files, issues, missing_details, unchecked = [], [], [], []
+    proofs = manifest.get("proofs", {})
     if manifest.get("comparison_sha256"):
-        page = out / "review" / "compare-0001.png"
+        proofs = {"compare-0001.png": manifest["comparison_sha256"]}
+    for name, expected_hash in proofs.items():
+        page = out / "review" / name
         try:
-            if page.parent.is_symlink():
+            if page.resolve().parent != out / "review":
                 raise ValueError("复核位置异常。")
-            secure_bytes(page, manifest["comparison_sha256"])
+            secure_bytes(page, expected_hash)
         except (OSError, ValueError):
-            issues.append({"reason": "原片与白底复核页缺失或发生变化。"})
+            issues.append({"path": "review/" + name, "reason": "原片与白底复核页缺失或发生变化。"})
     declared = [record["path"] for item in manifest["items"] for record in item["files"]]
     expected = set(declared)
     if len(declared) != len(expected):
@@ -487,7 +515,7 @@ def audit(out, work, reviewed=False, pack=None, include_originals=False, marks=F
             missing_details.append(item["id"])
         for record in item["files"]:
             try:
-                _checked_path(out, record)
+                _checked_path(out, record, decode=decode)
                 files.append(record)
             except (OSError, ValueError) as exc:
                 issues.append({**identity, "path": record["path"],
@@ -527,19 +555,72 @@ def audit(out, work, reviewed=False, pack=None, include_originals=False, marks=F
             item = manifest["items"][index - 1]
             if item["standard"] == "clean" and index not in missing_details and index not in detailed_items:
                 missing_details.append(index)
-    ready = complete and reviewed and not missing_details
-    result = {"status": "reviewed" if ready else ("ready_for_review" if complete else "partial"),
-              "detail_needed": missing_details[:50], "detail_needed_total": len(missing_details),
+    result = {"detail_needed": missing_details, "detail_needed_total": len(missing_details),
               "verified_detail_regions": sum(map(len, details.values())),
-              "unchecked_zones": unchecked[:50], "unchecked_zone_count": sum(len(i["zones"]) for i in unchecked),
+              "unchecked_zones": unchecked, "unchecked_zone_count": sum(len(i["zones"]) for i in unchecked),
               "total": len(anchor["sources"]), "verified_files": len(files), "complete": complete,
-              "delivery_ready": ready, "issues": issues[:50], "issues_total": len(issues),
-              "unexpected": extras[:50], "unexpected_total": len(extras), "network": False, "new_cost_cny": "0.00"}
+              "issues": issues, "issues_total": len(issues), "unexpected": extras, "unexpected_total": len(extras),
+              "network": False, "new_cost_cny": "0.00"}
     if hints is not None:
         result["marks"] = hints
+    return result, files
+
+
+def review(out, work, decisions=None):
+    """Register individual visual checks without billing, packaging or certifying the whole order."""
+    out = out.expanduser().resolve()
+    anchor, manifest = load(out, work)
+    with _detail_lock(work, manifest["id"]):
+        checks, _ = _checks(out, work, anchor, manifest, decode=False)
+        rows = triage.checked(work, manifest, checks, decisions=decisions, start=True)
+        return triage.summary(out, work, anchor, manifest, rows, checks)
+
+
+def review_status(out, work, manifest):
+    """Return only decisions still valid for this selection and these exact bytes."""
+    out = out.expanduser().resolve()
+    anchor, current = load(out, work)
+    if current != manifest:
+        raise ValueError("本批复核清单已变化。")
+    with _detail_lock(work, manifest["id"]):
+        rows = triage.read(work, manifest)
+        if rows is None:
+            return None
+        if any(r["status"] == "pass" for r in rows.values()):
+            checks, _ = _checks(out, work, anchor, manifest, decode=False)
+            rows = triage.checked(work, manifest, checks)
+        return {index: row["status"] for index, row in rows.items()}
+
+
+def audit(out, work, reviewed=False, pack=None, include_originals=False, marks=False):
+    out = out.expanduser().resolve()
+    anchor, manifest = load(out, work)
+    if include_originals and (not manifest["originals"] or not pack):
+        raise ValueError("原片打包需要 --pack 及已导出的完整原图副本。")
+    with _detail_lock(work, manifest["id"]):
+        return _audit_locked(out, work, anchor, manifest, reviewed, pack, include_originals, marks)
+
+
+def _audit_locked(out, work, anchor, manifest, reviewed, pack, include_originals, marks):
+    token = manifest["id"]
+    result, files = _checks(out, work, anchor, manifest, marks)
+    rows = triage.checked(work, manifest, result)
+    if rows is not None:
+        result.update(triage.groups(rows))
+    outstanding = rows is not None and bool(result["pending_ids"] or result["rejected_ids"])
+    complete = result["complete"]
+    ready = complete and reviewed and not result["detail_needed"] and not outstanding
+    result.update(status="reviewed" if ready else ("ready_for_review" if complete else "partial"),
+                  delivery_ready=ready)
+    for field in ("detail_needed", "issues", "unexpected", "unchecked_zones"):
+        result[field] = result[field][:50]
     if not ready:
-        result["next"] = (review_next(missing_details) if complete else
-                          "先核实缺失、变化或预筛失败的文件，未生成压缩包。")
+        if outstanding:
+            result["next"] = ("用 review --out 查看待查和退回项，按编号完成目检。已通过项保留，"
+                              "只处理具体问题项，不得整批重跑或打包。")
+        else:
+            result["next"] = (review_next(result["detail_needed"]) if complete else
+                              "先核实缺失、变化或预筛失败的文件，未生成压缩包。")
     if ready:
         if pack:
             dest = pack.expanduser()
@@ -594,11 +675,17 @@ def _detail_index(out, work, key):
 
 @contextmanager
 def _detail_lock(work, token):
-    """Serialize the read/merge/write on the existing private delivery anchor."""
+    """Serialize detail writes, incremental decisions and the final audit."""
     anchor = work / "deliveries" / (token + ".json")
-    with anchor.open("r+b") as handle:
+    # Windows byte locks also prohibit ordinary reads from the same area.
+    # Keep reads of the immutable source anchor independent of an active audit.
+    lock = anchor.with_suffix(".lock") if os.name == "nt" else anchor
+    if lock.is_symlink():
+        raise ValueError("复核锁不能使用符号链接。")
+    with lock.open("a+b" if os.name == "nt" else "r+b") as handle:
         if os.name == "nt":
             import msvcrt
+            handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
         else:
             import fcntl
@@ -710,7 +797,8 @@ def detail(args, work):
             "registered_regions": len(regions), "unchecked_zones": review_regions.outstanding(item, regions),
             "order": ["source", "white"], "delivery_ready": False,
             "network": False, "new_cost_cny": "0.00",
-            "next": "左原图，右成品。核实实物连接位置。流苏交叉、黑色绳头或无字布标本身不构成吊牌残留。"}
+            "next": "左原图，右成品。按规范核对修补边缘。clean 图要整块移除无字布标、洗标、金属铭牌、"
+                    "吊牌和专用挂绳，保留原流苏、功能件和非品牌装饰。"}
 
 
 def combined(out, rows, work, selections, sizes, jpg, originals, source_scope):
@@ -719,6 +807,22 @@ def combined(out, rows, work, selections, sizes, jpg, originals, source_scope):
     _check_candidates((item["source_sha256"], item.get("master_sha256") or digest(_white_hashes(item)))
                       for _, _, item in selections.values())
     original_names = _labels(rows, originals=True) if originals else []
+    # Carry a decision only after checking its exact source position and sealed file set.
+    approvals, parts = [], {}
+    for i, row in enumerate(rows, 1):
+        base, source, item = selections[row["path"]]
+        if base not in parts:
+            anchor, m = load(base, work)
+            parts[base] = anchor, m, review_status(base, work, m)
+        anchor, m, statuses = parts[base]
+        pos = item["id"] - 1
+        if (not 0 <= pos < m["total"] or anchor["sources"][pos] != source or m["items"][pos] != item
+                or item["verdict"] == "fail"):
+            raise ValueError("候选与原批次记录不符，未合并。")
+        if statuses is not None:
+            if statuses[item["id"]] != "pass":
+                raise ValueError("请先核对待查或退回项，不能作为合格候选合并。")
+            approvals.append(i)
     # A shared original can occur in several source folders. Merge all regions
     # by the original and final bytes, never by the local row number.
     evidence, visited = {}, set()
@@ -765,4 +869,13 @@ def combined(out, rows, work, selections, sizes, jpg, originals, source_scope):
             atomic(dest, secure_bytes(src, region["sha256"]))
             secure_bytes(dest, region["sha256"])
         _save_regions(out, work, key, [r for _, r in group.values()])
-    return seal(out, work, items, private_rows, sizes, jpg, originals, source_scope)
+    summary = seal(out, work, items, private_rows, sizes, jpg, originals, source_scope)
+    if approvals:
+        _, manifest = load(out, work)
+        with _detail_lock(work, manifest["id"]):
+            decisions = triage.empty(manifest)
+            for index in approvals:
+                decisions[index]["status"] = "pass"
+            triage.save(work, manifest, decisions)
+            summary.update(triage.groups(decisions), per_item_review=True)
+    return summary

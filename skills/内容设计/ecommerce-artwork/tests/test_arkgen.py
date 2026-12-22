@@ -131,7 +131,36 @@ class PromptTemplate(unittest.TestCase):
         self.assertIn("Remove all brand logos", text)
         self.assertIn("Keep the fringe complete", text)
         self.assertIn("#FFFFFF", text)
-        self.assertTrue(text.endswith("Remove gray haze over fringe."))
+        self.assertIn("Remove gray haze over fringe.", text)
+
+    def test_remove_the_whole_label_even_if_blank_and_reconnect_the_product(self):
+        text = arkgen.build_prompt("一条格纹围巾", fringe="细流苏", label="left seam", zones=["left"],
+                                   remove="金色品牌吊牌", keep="原有流苏和格子")
+        for term in ("Remove sewn labels", "care labels", "blank beige", "metal nameplates",
+                     "label-only", "stitching", "background", "plaid", "left seam", "金色品牌吊牌",
+                     "原有流苏和格子", "Keep the 细流苏 complete", "entire image for labels and props"):
+            self.assertIn(term, text)
+        for term in ("Keep sewn labels", "blank label faces", "integral sewn labels"):
+            self.assertNotIn(term, text)
+        preserve = arkgen.build_prompt("一条格纹围巾", standard="preserve")
+        self.assertIn("preserve all original text", preserve)
+        self.assertIn("Keep hanging tags", preserve)
+        self.assertNotIn("Remove sewn labels", preserve)
+
+    def test_scarf_scene_removes_only_props_and_never_targets_the_merchandise(self):
+        for subject in ("围巾", "格纹披肩", "wool scarves", "SHAWL", "original product(s)",
+                        "exact product(s) shown in the source photo, with all their real accessories"):
+            with self.subTest(subject=subject):
+                text = arkgen.build_prompt(subject)
+                for term in ("only a scarf or shawl", "black handbag", "gold clasp", "wristwatch",
+                             "white coat", "seat", "sofa"):
+                    self.assertIn(term, text)
+        for subject in ("one black handbag", "大衣", "one wristwatch", "一张沙发"):
+            with self.subTest(subject=subject):
+                text = arkgen.build_prompt(subject)
+                self.assertIn("showing ONLY the " + subject, text)
+                self.assertNotIn("only a scarf or shawl", text)
+                self.assertIn("functional hardware", text)
 
     def test_none_switches_and_required_subject(self):
         text = arkgen.build_prompt("navy cap", label="none", fringe="none")
@@ -246,6 +275,23 @@ class OfflineCLI(unittest.TestCase):
 
 
 class GenerateCLI(OfflineCLI):
+    def test_inline_and_file_prompt_cannot_omit_the_clean_finish(self):
+        path = self.tmp / "custom.txt"
+        path.write_text("Keep all accessories.", "utf8")
+        for choice in (["--prompt", "Keep all accessories."], ["--prompt-file", str(path)]):
+            with self.subTest(choice=choice[0]):
+                code, out = self._run([
+                    "generate", "--input", str(self.src), "--out", str(self.tmp / "out.png"),
+                    "--subject", "one scarf", "--extra", "Keep decorative motifs.", *choice, "--dry-run",
+                ])
+                self.assertEqual(code, 0, out)
+                prompt = json.loads(out)["prompt"]
+                self.assertTrue(prompt.startswith("Keep all accessories."))
+                self.assertLess(prompt.index("Keep decorative motifs."), prompt.index("Remove sewn labels"))
+                self.assertIn("metal nameplates", prompt)
+                self.assertIn("gold clasp", prompt)
+                self.network.assert_not_called()
+
     def test_dry_run_never_touches_network(self):
         with mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=AssertionError("no network")):
             code, out = self._run([
@@ -326,7 +372,7 @@ class GenerateCLI(OfflineCLI):
             sent.clear()
             code2, stdout2 = self._authorized([
                 "generate", "--input", str(self.src), str(second),
-                "--bundle", "--out", str(self.tmp / "fused.png"), "--subject", "scarf",
+                "--bundle", "--out", str(self.tmp / "fused.png"), "--subject", "scarf", "--allow-repeat",
             ])
             self.assertEqual(code2, 0, stdout2)
             self.assertEqual(len(sent), 1)
@@ -431,6 +477,9 @@ class PlanAndGuards(OfflineCLI):
         prompts = [p["prompt"] for p in sent]
         self.assertTrue(any("plaid wool scarf" in p and "paper tag; floor" in p for p in prompts))
         self.assertTrue(any(p.startswith("Custom full prompt for beanie.") and "text-free emblems" in p for p in prompts))
+        for prompt in prompts:
+            self.assertIn("Remove sewn labels", prompt)
+            self.assertIn("metal nameplates", prompt)
         self.assertTrue((self.tmp / "gen/A.png").is_file())
         self.assertTrue((self.tmp / "gen/B.png").is_file())
         rows_out = [json.loads(line) for line in meta.read_text("utf8").splitlines()]

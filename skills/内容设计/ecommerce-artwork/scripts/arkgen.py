@@ -232,12 +232,14 @@ def _cap(value):
 # The same finish standard applies to all product categories.
 LABEL_LINES = {
     "clean": (
-        "Remove all text naturally across the entire product and image, including letters, digits, "
-        "Chinese characters, brand lettering, wordmarks, printed text, prices, barcode numbers, "
-        "pseudo-characters and partial strokes. Leave no letters, no numbers and no new writing. "
-        "Keep sewn labels and care labels, their original shape, borders and stitching intact. "
-        "Restore naturally blank label faces using the same material, weave and color. Continue "
-        "the underlying texture seamlessly, without solid patches, blur, smears or pixelation."
+        "Label rules override conflicting keep notes. Remove sewn labels, woven tags, care labels, "
+        "size tabs and metal nameplates in full, even blank or unreadable. Include any blank beige "
+        "fabric tab protruding from a seam and any gold brand plaque. Remove label-only borders and "
+        "stitching, backings, fasteners and shadows. Leave no blank patch, plate or stub. Rejoin the "
+        "product edge. Restore background outside it. Inside, continue the same material, color, "
+        "texture, folds and any plaid lines from adjacent areas without blur or smears. "
+        "Remove all text including Chinese characters, brand lettering, printed text, prices, "
+        "barcodes, pseudo-characters and partial strokes. Leave no letters, no numbers or new writing."
     ),
     "preserve": (
         "Unless specifically listed for editing below, preserve all original text, logos, trademarks, "
@@ -246,20 +248,15 @@ LABEL_LINES = {
 }
 TAG_LINES = {
     "clean": (
-        "Remove external hangtags, retail paper tags and price cards completely, including only the "
-        "fasteners, strings and beads used solely to attach those tags. Remove all brand logos, "
-        "including text-free emblems, graphic trademarks, monograms, brand stickers, branded badges, "
-        "brand-only patches and embossed or engraved brand marks. Remove only the branding on "
-        "functional hardware and integral sewn labels. Restore the product surface "
-        "or background underneath naturally. Remove every layer of stacked or partly hidden retail tags, "
-        "including backing cards, plastic fasteners, pins, loops and tag shadows. Reconnect the visible "
-        "weave, pile, print, folds and silhouette using adjacent evidence. Leave no blank hanging cards. "
-        "Remove non-product marketing overlays even when textless or crossing the product: corner badges, "
-        "flame and sparkle effects, promo banners, stickers, borders, floating icons and callouts, including "
-        "the whole graphic, its backing, glow and shadow. Remove disposable packing bands, paper sleeves "
-        "and ties used only for packaging. Keep real decorative motifs and do not erase actual product "
-        "details beneath or beside overlays. Keep functional straps, "
-        "laces, cords, decorative beads and genuine product accessories."
+        "Remove external hangtags, price cards and every layer of stacked paper tags, backing cards, "
+        "plastic fasteners, pins, tag shadows and any loops, strings or beads used solely to attach "
+        "those tags. Remove all brand logos, text-free emblems, graphic trademarks, monograms, "
+        "brand stickers, brand-only patches and engraved or embossed brand marks. Keep functional hardware "
+        "such as the product's own clasps, buckles and zippers with only branding erased. "
+        "Remove entire promo overlays, even textless corner badges, flame and sparkle effects, banners, "
+        "stickers, borders, icons, their backing, glow and shadow. Remove disposable packing bands, "
+        "paper sleeves and ties. Keep the product's own straps, laces, cords and decorative beads. Restore covered "
+        "details and do not erase real motifs."
     ),
     "preserve": "Keep hanging tags, cards and their attachments intact unless explicitly listed for removal.",
 }
@@ -295,13 +292,27 @@ def build_prompt(subject, remove=None, keep=None, label=None, fringe=None, extra
         framing,
         "Keep non-text graphics, patterns and appliqués that are ordinary decoration, every separate or "
         "detachable component and genuine accessories. Keep complete outlines. Do not invent details.",
-        TAG_LINES[standard],
     ]
+    if standard == "preserve":
+        lines.append(TAG_LINES[standard])
+    else:
+        lines.append("Remove unrelated people, hands, feet and props including edge fragments and their reflections.")
+        # Cover the common scarf scene, including the two default subjects
+        # used when the host did not name the product. Never target a bag or
+        # a watch just because it was a prop in a different photograph.
+        if (subject.casefold().startswith(("original product(s)", "exact product(s) shown in the source photo"))
+                or re.search(r"\b(?:scarfs?|scarves|shawls?|pashminas?|mufflers?)\b|围巾|圍巾|围脖|披肩|丝巾|絲巾",
+                             subject, re.I)):
+            lines.append("If only a scarf or shawl is for sale, remove any props present: black handbag "
+                         "on the left (including its gold clasp), wristwatch, white coat, chair, seat "
+                         "and sofa. Keep the original strands and woven edges.")
     if zones:
+        scope = ("Check the entire image for labels and props. " if standard == "clean"
+                 else "Apply the editing rules only to the specified non-product elements. ")
         lines.append("Check these regions of image 1 individually: " + ", ".join(zones)
-                     + ". Apply the editing rules only to the specified non-product elements. "
-                     "Do not clear whole regions, cut off corners or crop the product.")
-    lines.append(LABEL_LINES[standard])
+                     + ". " + scope + "Do not clear whole regions, cut off corners or crop the product.")
+    if standard == "preserve":
+        lines.append(LABEL_LINES[standard])
     label = (label or "").strip()
     if label.lower() not in ("", "none", "auto"):
         lines.append(label.replace("{subject}", subject))
@@ -315,6 +326,9 @@ def build_prompt(subject, remove=None, keep=None, label=None, fringe=None, extra
     lines.append(BG_LINES[background])
     if extra and extra.strip():
         lines.append(extra.strip())
+    if standard == "clean":
+        # Apply the same finish after inline, file and per-row custom notes.
+        lines.extend((LABEL_LINES[standard], TAG_LINES[standard]))
     return "\n".join(lines)
 
 
@@ -666,6 +680,7 @@ class Job:
     mode: str = "request"
     cached: dict = None
     duplicate: int = None
+    repair_of: str = None
 
     @property
     def output(self):
@@ -827,7 +842,7 @@ def _cache(job, ledger, local=False, excluded=None):
     return None
 
 
-def _plan(args, ledger, readonly=False, selection=None):
+def _plan(args, ledger, readonly=False, selection=None, *, checked_refs=None):
     if args.skip_existing and args.overwrite:
         raise ArkError("--skip-existing 与 --overwrite 不能同时使用。")
     if bool(args.plan) == bool(args.input):
@@ -859,7 +874,9 @@ def _plan(args, ledger, readonly=False, selection=None):
         groups = [args.input] if args.bundle else [[x] for x in args.input]
         rows = [{"input": group, "out": args.out} for group in groups]
 
-    jobs, skipped, by_path, decoded = [], [], {}, {}
+    # Resuming a reviewed wave re-hashes every original. Reuse decoded
+    # metadata only on an exact digest hit in this private batch.
+    jobs, skipped, by_path, decoded = [], [], {}, dict(checked_refs or {})
     for no, row in enumerate(rows, 1):
         skip = str(row.get("skip") or "").strip().lower()
         if skip in {"1", "true", "yes", "y", "on", "是", "跳过", "skip"}:
@@ -926,7 +943,10 @@ def _plan(args, ledger, readonly=False, selection=None):
                 job.mode = "reuse"
                 continue
             if job.action in billed or (args.direct and next(ledger.candidates(job.action), None) is not None):
-                raise ArkError("此项已有成功或扣费记录，但没有可校验的成品。先恢复原文件，明确要求再次付费才可使用 --allow-repeat。")
+                hint = ("先核对 pending 和原账单，用 recover 或 review 查找并核实候选。禁止自动重发。"
+                        if args.direct or selection is not None else
+                        "先恢复原文件并核账。仅在明确要求再次付费后才可使用 --allow-repeat。")
+                raise ArkError("此项已有成功或扣费记录，但没有可校验的成品。" + hint)
         if job.action in previous:
             job.mode = "duplicate"
             job.duplicate = previous[job.action]
@@ -1000,6 +1020,7 @@ def _quote(args, jobs, skipped, cap, code, total):
 def _record(job):
     return {
         "id": secrets.token_hex(12), "row": job.row, "ok": False, "pending": False, "requests": 0,
+        **({"repair_of": job.repair_of} if job.repair_of else {}),
         "model": job.opts.model, "standard": job.opts.standard, "prompt_source": job.prompt_source,
         "view": job.opts.view, "zones": job.opts.zones,
         "inputs": [str(r["path"]) for r in job.refs],
@@ -1191,7 +1212,41 @@ def _execute(args, jobs, skipped, meta, meta_digest, ledger, key, key_source, ca
     return result
 
 
-def cmd_generate(args, *, selection=None):
+def _check_history(jobs, ledger, *, repeat=False, repairs=None):
+    """An edited prompt, renamed input or changed model must not silently bill again."""
+    import recognize
+    import triage
+    work = recognize.home_ok()
+    lookup = {}
+    for job in jobs:
+        ref = job.refs[0]
+        if job.mode != "request":
+            if job.cached and triage.rejected(work, ref["sha256"], job.cached["sha256"], job.opts.standard):
+                raise ArkError(f"第 {job.row} 项有已退回的复用图。先分拣、处理该项，不可更换样图后继续付费。")
+            continue
+        job.repair_of = (repairs or {}).get(job.row)
+        if not repeat and not job.repair_of and triage.has_candidate(work, ref["sha256"]):
+            raise ArkError(f"第 {job.row} 项已有本地候选。先 review 对照分拣，只有明确退回项才可按要求返工。")
+        for value in (ref["sha256"], ref["upload_sha256"]):
+            lookup.setdefault(value, {})[job.row] = job
+    prior = {}
+    for source, sent, state, receipt in ledger.prior_sources(set(lookup)):
+        matched = {**lookup.get(source, {}), **lookup.get(sent, {})}
+        for no, job in matched.items():
+            if state == "pending":
+                raise ArkError(f"第 {no} 项同一原片有待核请求，请查 pending。换提示词、模型或目录也不能重发。")
+            if not receipt.get("reused"):
+                prior.setdefault(no, (state, receipt))
+    if not repeat:
+        for no, (state, record) in prior.items():
+            actual = (record.get("written") or [{}])[0].get("sha256")
+            if (state != "done" or not actual or actual != (repairs or {}).get(no)
+                    or record.get("repair_of") == actual):
+                raise ArkError(f"第 {no} 项原片已有生成或计费记录。先用 recover 找回候选、review 逐项核对。"
+                               "改提示词不能再次扣费，明确要求返工时仅处理已拒收项。")
+
+
+def cmd_generate(args, *, selection=None, batch=None, repairs=None):
     cap = _cap(args.max_cost_cny)
     if args.direct and (args.dry_run or args.confirmed or args.expect is not None or
                         args.overwrite or args.retries or args.allow_repeat):
@@ -1205,14 +1260,42 @@ def cmd_generate(args, *, selection=None):
         key, key_source = resolve_key() if total else (None, None)
         if key and len(key) >= 8 and any(key in j.prompt for j in jobs):
             raise ArkError("提示词包含方舟凭据，未显示、保存或提交。")
+        if batch is not None or repairs:
+            binding = fingerprint([binding, batch, repairs])
+        requested = [j for j in jobs if j.mode == "request"]
+        # A raw plan has no evidence that a human or a vision host checked
+        # the first result. Only an explicitly quoted small manual selection
+        # or a same-photo two-model comparison can bypass staged processing.
+        compare = (len(jobs) == 2 and {j.opts.model for j in jobs} == set(COMPARISON_MODELS)
+                   and jobs[0].refs == jobs[1].refs and jobs[0].prompt == jobs[1].prompt)
+        raw_limit = DEFAULT_CONCURRENCY if args.confirmed and selection is None else 1
+        staged_only = batch is None and len(requested) > raw_limit and not compare
         bound = fingerprint([binding, key, str(total)]) if key and not args.direct else None
         cap_text = str(cap.normalize()) if cap is not None else None
+        if total:
+            # Reconcile the source before offering to spend again, including
+            # when an old version used a different clean-up prompt.
+            _check_history(jobs, ledger, repeat=args.allow_repeat, repairs=repairs)
+        if repairs and any(j.row in repairs and (j.cached or {}).get("sha256") == repairs[j.row]
+                           for j in jobs):
+            raise ArkError("命中已拒收的旧版本。未重新计费，请按实物核对修订要求。")
         if args.dry_run:
-            code = ledger.issue(bound, cap_text) if key and (cap is None or total <= cap) else None
-            return _quote(args, jobs, skipped, cap, code, total)
+            # Unstaged previews remain useful as estimates. No bulk execution
+            # ticket may be created for an uninspected directory.
+            needs_brief = batch is None and not compare and len(requested) > (
+                DEFAULT_CONCURRENCY if selection is None else 1)
+            code = ledger.issue(bound, cap_text) if key and not needs_brief and (cap is None or total <= cap) else None
+            report = _quote(args, jobs, skipped, cap, code, total)
+            if needs_brief:
+                report.pop("key_note", None)
+                report.update(needs_brief=True, next="仅估价。批量请用 inspect 逐图核实，再用 quote --brief。")
+            return report
         if cap is not None and total > cap:
             raise ArkError(f"预估费用 {total:.2f} 元超过上限 --max-cost-cny {cap} 元。")
         if total:
+            if staged_only:
+                raise ArkError("批量生成不能整批直接提交。请先 inspect 核实主体、外物和标签，"
+                               "再用 cutout --brief 分组验样。未上传。")
             if not key:
                 if args.direct:
                     return {"ok": False, "status": "needs_key", "network": False, "images_sent": 0,
@@ -1229,6 +1312,9 @@ def cmd_generate(args, *, selection=None):
                 ledger.consume(args.expect, bound, cap_text)
         elif args.expect is not None or args.confirmed:
             raise ArkError("本批无需提交，不能使用旧确认码。请核对最新预演。")
+        if batch is not None and total:
+            import batches
+            return batches.begin(batch, args, jobs, meta, meta_digest, ledger, key, key_source, total, repairs)
         return _execute(args, jobs, skipped, meta, meta_digest, ledger, key, key_source, cap, total)
 
 

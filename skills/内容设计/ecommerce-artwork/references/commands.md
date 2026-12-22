@@ -72,7 +72,7 @@ python3 -B scripts/ecommerce.py setup
 `quote` / `cutout`、`local --candidate` 或精修计划的 `zones` 把指定位置列为必查区域。按图调整，别把示例位置套到每张图。`detail` 逐处登记原图和成品的对应放大框，缺一处都不能完成验收。
 
 - 浮在画面上的火花、无字奖章、图框、价格气泡和宣传图标用 `--issue overlay`。保留商品本身的普通印花和装饰。包装纸带、一次性固定件用 `--issue packaging`，真实背带、腕绳和绳结要留。
-- 多层标签用 `--issue tag`。例如 `--remove "整叠深蓝吊牌、白卡、底卡、专用扣绳和阴影，外侧还原背景，内侧照原褶皱续接绒毛"`。区分外挂卡片和缝进面料的标体。卡片跨过商品轮廓时逐层核对，不留边角。
+- 有布标、铭牌、叠挂卡片时用 `--issue tag`。例如 `--remove "左侧米色缝标、整叠深蓝吊牌、白卡、底卡、专用扣绳和阴影，外侧还原背景，内侧照原褶皱续接绒毛"`。无字标体也整块去掉，不能只擦字。保留功能扣与承重连接处。
 - 只说“抠图”保持原摆法。用户明确要求“展开做平铺”才在同一张原图的报价和执行参数中加 `--view flat-lay --reference "$SAME_ITEM_FLAT"`。先目检确保第二张是同款同色且真实展开的参考。禁止拿别款、截图缩略图或复制原片代替。仅将用户指定的原片与同款参考图交给方舟，缺参考先停该张。
 - 遮挡只涉及可由相邻重复纹理验证的小片区域时，保留轮廓并重点复核。挡住无法确认的领型、结构或配件时标 `--issue occluded`，找到同款同色可靠参考后才附 `--reference` 继续。普通参考图不会触发展开。
 
@@ -86,11 +86,11 @@ python3 -B scripts/ecommerce.py setup
 
 `local` 只用已有透明或干净白底、单色近白底。原场景图需先分离商品。`--candidate` 表示已有的独立精修候选，和 `--input` 按相同顺序配对。不能凭目录里有同名图认定已处理。`remember` 只绑定已经对照通过、坐标和像素尺寸与原图一致的透明 PNG，不能覆盖另一版。只在该原片确实需要已复核的旋转角度时加 `--angle`。重复图换名字也能命中，内容变化后重新判断。
 
-## 有额外规格的单图和同类批量
+## 有额外规格的单图
 
 看图后决定本次处理标准。白底或透明原图上有字、品牌标识、吊牌或道具时，分别明确传 `--issue text`、`--issue brand`、`--issue tag`、`--issue external`。可重复。再写清要移除和保留的位置。这样会直接对原片做一次编辑。图标归属不清或实物被遮挡，标 `--issue uncertain-mark` 或 `--issue occluded` 先核对。只有用户明确要保留原字原标才用 `--standard preserve`。
 
-图已在当前对话中看清时，不要重复检查环境或先报价。两条命令之间必须目检。
+图已在当前对话中看清时，不要重复检查环境或先报价。处理后目检，有标签时再做原标位放大对照。
 
 ```sh
 "$PY" -B scripts/ecommerce.py 美化 --direct --input "$FILE" --out "$WORK/cup" \
@@ -98,7 +98,7 @@ python3 -B scripts/ecommerce.py setup
   --remove "杯底商标、纸吊牌和专用挂绳、桌面" --keep "盖子、把手、磨砂质感与浮雕花纹"
 ```
 
-这一节的 `cutout` 要打开 `results.comparison`、`results.first.max_white`。单图 `quick` 已包含原尺寸白底图，只打开 `comparison` 一次。如果指定了 `--zones` 或发现真实疑点，按[验收说明](quality.md)逐处放大。核对通过后再运行。
+这一节的 `cutout` 要打开 `results.comparison`、`results.first.max_white`。单图 `quick` 看无损 `comparison`。示例中有吊牌，需按[验收说明](quality.md)用 `detail` 看清原标位。若指定了 `--zones`，逐区放大核对。实看通过再运行。
 
 ```sh
 "$PY" -B scripts/ecommerce.py audit --out "$WORK/cup" --reviewed
@@ -109,7 +109,7 @@ python3 -B scripts/ecommerce.py setup
 - 为兼容旧脚本，裸 `cutout` 无执行参数时仍不产生新费用。不要把这个兼容入口当成日常工作流。用户已经要求先询价时，不用 `--direct` 代替报价确认。后台成本字段留作核账，平时直接交图。
 - 未指定模型默认 Flash。明确指定才用 `--model 5.5`。明确要求同条件对比才用 `--compare`，同图同提示词两款各一次。返回 `comparison.png` 和两套独立目录，只交选中版本。
 - `--size 1600x1600` 为生成尺寸，`--sizes 1088,1600` 为本地导出尺寸。`--transparent` 要求真实透明稿，`--white-only` 只要白底。普通原片生成透明图需明确选择 5.5。`quick`、`quote` 和 `cutout` 都支持 `--pair`，等同于 `--count 2`。成套两件同框只生成一张。
-- 一次 `--input` 可选多张。整批用 `--folder "$ORIG" --recursive --inventory "$INVENTORY"`，`$INVENTORY` 为 `inspect` 生成的初始清单。选定原片、差异化要求用[逐图计划](generation.md)。`--workers` 可取 1–4，默认 4。按账号限制下调。一次批量调用，不要为每张图单独启动生成进程。
+- 多图及目录改走[分组验样和分拣](batches.md)。先 `inspect` 逐项看图，后续沿用相同范围和顺序。`cutout --brief` 先出每组代表样，复核通过才用 `advance` 处理下一轮。`--workers` 可取 1–4，默认 4。只有旧图或反馈先用 `review` 或 `recover`，禁止重复下单。
 - `cutout` 已包含收尾。若仅需换尺寸或完善排版，先用原稿或私有回执，不能因预筛提示重新生成。`timing_s.total` 是进程内处理时长，`generation` 是请求执行（含读写及复用）耗时，`export` 为本地收尾时长，单位秒。宿主思考、启动和查看文件的时间另计。
 
 ## 合并和交付
@@ -119,4 +119,4 @@ python3 -B scripts/ecommerce.py setup
 "$PY" -B scripts/ecommerce.py audit --out "$WORK/all" --marks
 ```
 
-只列本次实际存在的分组。合并按原路径和内容校验，规格需一致，每个位置一份有效候选。失败件可以用另一组通过的同源候选补齐。默认批量在 `originals` 保留原件，`--no-originals` 可省略。单图用 `--originals` 可另存原片。按[验收说明](quality.md)逐图检查，最后再打包。
+只列本次实际存在的分组。按原路径和内容校验，各组规格一致，先保留通过项。待查或已退回的候选不参与合并。只有原始清单每个位置恰好一份有效候选才齐套。批量在 `originals` 保留原件，`--no-originals` 可省略。单图用 `--originals` 可另存原片。按[验收说明](quality.md)逐图登记，最后再打包。
