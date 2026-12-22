@@ -1,0 +1,447 @@
+"""Offline end-to-end coverage of the three routes. Generated fixtures only."""
+import base64
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import arkgen
+import credentials
+import ecommerce
+import pictures
+import recognize
+import workflow
+from test_arkgen import FakeHTTPResponse, successful_doc
+
+
+def synthetic(color="#AA4020", background=None, count=1, width=256):
+    im = Image.new("RGBA" if background is None else "RGB", (width, width),
+                   (5, 12, 21, 0) if background is None else background)
+    pen = ImageDraw.Draw(im)
+    for i in range(count):
+        x0 = int(width * (.1 + (.82 * i) / count))
+        x1 = x0 + int(width * .68 / count)
+        pen.rounded_rectangle((x0, width // 5, x1, 4 * width // 5), width // 30, fill=color)
+        pen.rectangle((x0 + 8, width // 2, x1 - 8, width // 2 + 4), fill="#DBB960")
+    return im
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.raw = self.root / "原图"
+        self.raw.mkdir()
+        self.app = self.root / "private"
+        self.out = self.root / "result"
+        self.guard_key = "offline-key-for-synthetic-only"
+        for guard in (
+            patch.dict(os.environ, {"ECOMMERCE_ARTWORK_HOME": str(self.app),
+                                    "HOME": str(self.root), "USERPROFILE": str(self.root),
+                                    "ARK_API_KEY": self.guard_key,
+                                    "ECOMMERCE_ARK_KEY_FILE": str(self.root / "unused.json")}),
+            patch("socket.socket.connect", side_effect=AssertionError("network")),
+            patch("socket.getaddrinfo", side_effect=AssertionError("network")),
+        ):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def image(self, name="杯子.png", **opts):
+        file = self.raw / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        synthetic(**opts).save(file)
+        return file
+
+    def cmd(self, *args, parameters=()):
+        parsed = ecommerce.parser().parse_args(list(map(str, args)))
+        return ecommerce.run(parsed, parameters=list(map(str, parameters)))
+
+    def cli(self, *args, expected=0):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            status = ecommerce.main(list(map(str, args)))
+        result = buf.getvalue()
+        self.assertEqual(status, expected, result[:600])
+        self.assertNotIn(self.guard_key, result)
+        return json.loads(result)
+
+    def respond(self, request, timeout=None):
+        body = json.loads(request.data)
+        doc = successful_doc(model=body["model"])
+        doc["usage"]["input_images"] = len(body["image"]) if isinstance(body["image"], list) else 1
+        bg = None if body["background"] == "transparent" else "white"
+        blob = pictures.image_bytes(synthetic(background=bg, width=1600))
+        doc["data"][0].update(b64_json=base64.b64encode(blob).decode(), background=body["background"])
+        return FakeHTTPResponse(json.dumps(doc).encode())
+
+    def test_all_categories_use_the_selected_finish_standard(self):
+        for name in ("围巾", "手提包", "玻璃杯", "套装", "首饰", "数码相机", "拖鞋"):
+            src = self.image(name + ".PNG", background="#B0A595")
+            for issue in ("occluded", "uncertain-mark"):
+                q = self.cmd("quote", "--input", src, "--issue", issue)
+                self.assertEqual(q["status"], "needs_review")
+                self.assertNotIn("expect", q)
+            for issue in ("tag", "brand", "text", "edge"):
+                q = self.cmd("quote", "--input", src, "--issue", issue, "--subject", name)
+                self.assertEqual(q["estimate"]["total_cny"], .18)
+                self.assertIn("text-free emblems", q["prompt"])
+                self.assertIn("Keep sewn labels", q["prompt"])
+                self.assertIn(name, q["prompt"])
+                self.assertFalse(q["network"])
+            preserve = self.cmd("quote", "--input", src, "--standard", "preserve", "--issue", "text")
+            self.assertEqual(preserve["standard"], "preserve")
+            self.assertIn("preserve all original text", preserve["prompt"])
+            self.assertNotIn("Remove all brand logos", preserve["prompt"])
+
+    def test_full_stacks_promo_graphics_and_packing_on_existing_white_are_edits(self):
+        pic = self.image("折叠格衬衫.png", background="white")
+        for issue in ("tag", "overlay", "packaging"):
+            request = self.cli("quote", "--input", pic, "--issue", issue,
+                               "--zones", "bottom-left,top-right,center")
+            self.assertEqual(request["to_generate"], 1)
+            self.assertEqual(request["sample"][0]["view"], "original")
+            for phrase in ("every layer", "stacked", "plastic fasteners", "tag shadows",
+                           "flame", "corner badges", "textless", "packing bands",
+                           "bottom-left", "top-right", "keep a folded item folded",
+                           "Do not move", "do not erase", "no blank"):
+                self.assertIn(phrase, request["prompt"], phrase)
+            self.assertNotIn("unfold the garment", request["prompt"])
+            self.assertFalse(request["network"])
+        self.cli("quote", "--input", pic, "--issue", "tag", "--zones", "guess", expected=2)
+        self.cli("local", "--input", pic, "--issue", "overlay", expected=2)
+
+    def test_flat_lay_requires_unique_same_item_reference_and_its_price(self):
+        pic = self.image("folded.png", background="white")
+        ref = self.image("laid out.png", background="#777777")
+        copy = self.image("copy.png", background="white")
+        args = ["--input", pic, "--view", "flat-lay", "--issue", "overlay", "--out", self.out,
+                "--sizes", 256, "--subject", "one shirt"]
+        self.assertEqual(self.cli("quote", *args, expected=2)["status"], "needs_review")
+        self.cli("quote", *args, "--reference", copy, expected=2)
+        self.cli("quote", "--folder", self.raw, "--reference", ref, "--view", "flat-lay", expected=2)
+        args.extend(["--reference", ref])
+        q = self.cli("quote", *args)
+        self.assertEqual(q["estimated_cost_cny"], .23)
+        self.assertEqual(q["price_breakdown"][0]["input_images_per_request"], 2)
+        self.assertEqual(q["sample"][0]["inputs"], [str(pic.resolve()), str(ref.resolve())])
+        self.assertIn("unfold the garment", q["prompt"])
+        self.assertIn("same product", q["prompt"])
+        self.assertNotIn("keep a folded item folded", q["prompt"])
+        self.assertNotIn("Do not move", q["prompt"])
+        self.assertEqual(self.cli("quote", *args, "--model", "flash")["estimated_cost_cny"], .12)
+        auth = ["--confirmed", "--expect", q["expect"], "--max-cost-cny", ".23"]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
+            original = ref.read_bytes()
+            self.image("laid out.png", background="#313131")
+            self.cli("cutout", *args, *auth, expected=2)
+            post.assert_not_called()
+            ref.write_bytes(original)
+            r = self.cli("cutout", *args, *auth)
+            self.assertEqual(r["status"], "ready_for_review")
+            post.assert_called_once()
+            item = json.loads((self.out / "manifest.json").read_bytes())["items"][0]
+            self.assertEqual(item["view"], "flat-lay")
+            self.assertEqual((r["requests"], r["images_sent"]), (1, 2))
+            self.assertEqual(json.loads(post.call_args.args[0].data)["model"], arkgen.DEFAULT_MODEL)
+            self.assertEqual(len(json.loads(post.call_args.args[0].data)["image"]), 2)
+            ref.unlink()
+            self.assertFalse(self.cli("audit", "--out", self.out, expected=2)["complete"])
+
+    def test_one_zoom_cannot_clear_other_corner_or_center_checks(self):
+        pic = self.image("折叠.png", background="white")
+        args = ["--input", pic, "--out", self.out, "--sizes", 256,
+                "--zones", "bottom-left,top-right,center", "--issue", "overlay", "--issue", "packaging"]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond):
+            q = self.cli("quote", *args)
+            self.cli("cutout", *args, "--confirmed", "--expect", q["expect"], "--max-cost-cny", ".18")
+        target = self.root / "approved.zip"
+        audit = ["audit", "--out", self.out, "--reviewed", "--pack", target]
+        for box, missing in (("4,207,40,40", {"center","top-right"}),
+                             ("220,2,30,30", {"center"}), ("96,96,64,64", set())):
+            self.cli("detail", "--out", self.out, "--id", 1, "--source-box", box, "--box", box)
+            check = self.cli(*audit, expected=2 if missing else 0)
+            self.assertEqual(target.exists(), not missing)
+            if missing:
+                self.assertEqual(set(check["unchecked_zones"][0]["zones"]), missing)
+            else:
+                self.assertTrue(check["delivery_ready"])
+                self.assertEqual(check["verified_detail_regions"], 3)
+
+    def test_cutout_confirm_once_bind_original_and_reuse(self):
+        src = self.image(background="#B0A595")
+        raw = src.read_bytes()
+        shutil.copyfile(src, self.raw / "同款.png")
+        self.image("透明.png", color="#483b95")
+        args = ["--folder", self.raw, "--out", self.out, "--sizes", "256,320", "--keep", "把手、金线"]
+        quote = self.cmd("quote", *args)
+        self.assertEqual((quote["requested"], quote["unique_images"], quote["to_generate"]), (3, 2, 1))
+        self.assertEqual(quote["same_batch_duplicates"], 1)
+        self.assertEqual(quote["estimate"]["total_cny"], .18)
+        self.assertEqual(self.cmd("cutout", *args)["status"], "needs_confirmation")
+        auth = ["--max-cost-cny", ".18", "--expect", quote["expect"], "--confirmed"]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
+            for change in (["--count", 3], ["--standard", "preserve"], ["--no-originals"],
+                           ["--jpg"], ["--model", "flash"]):
+                with self.assertRaises((ValueError, arkgen.ArkError)):
+                    self.cmd("cutout", *args, *change, *auth)
+            self.assertFalse(self.out.exists())
+            post.assert_not_called()
+            done = self.cmd("cutout", *args, *auth)
+            self.assertEqual(done["new_cost_cny"], .18)
+            self.assertEqual(done["status"], "ready_for_review", done)
+            self.assertFalse(done["delivery_ready"])
+            self.assertEqual(src.read_bytes(), raw)
+            manifest = json.loads((self.out / "manifest.json").read_bytes())
+            self.assertEqual(len(manifest["items"]), 3)
+            self.assertEqual(set(manifest["items"][0]["checks"]), {"256", "320"})
+            self.assertIn("把手", manifest["items"][0]["keep"])
+            q = self.cmd("quote", "--folder", self.raw, "--keep", "把手、金线")
+            self.assertEqual(q["estimate"]["total_cny"], 0)
+            rerun = self.cmd("cutout", "--input", src, "--sizes", 300, "--keep", "把手、金线")
+            self.assertEqual(rerun["reused"], 1)
+            self.assertEqual(rerun["new_cost_cny"], 0)
+            self.assertFalse(rerun["network"])
+            post.assert_called_once()
+
+    def test_local_uses_clean_input_only_and_detects_touching_sets(self):
+        raw = self.image(background="tan")
+        with self.assertRaises(ValueError):
+            self.cmd("local", "--input", raw, "--sizes", 256)
+        white = self.image("white.png", background="white")
+        q = self.cmd("quote", "--input", white, "--white-only")
+        self.assertEqual(q["new_cost_cny"], "0.00")
+        transparent = self.image("set.png")
+        done = self.cmd("local", "--input", transparent, "--count", "3", "--out", self.out, "--sizes", "256")
+        self.assertEqual(done["results"]["counts"]["warn"], 1)
+        data = json.loads((self.out / "manifest.json").read_bytes())
+        self.assertIn("check_quantity:expected=3", str(data["items"][0]["reasons"]))
+        self.assertEqual(data["items"][0]["standard"], "clean")
+
+    def test_compare_requires_one_source_separate_authorization_and_never_auto_charges(self):
+        src = self.image(background="tan")
+        other = self.image("另一款.png", background="gray")
+        args = ["--input", src, "--compare", "--out", self.out, "--sizes", "256"]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
+            with self.assertRaises(ValueError):
+                self.cmd("quote", "--input", src, other, "--compare")
+            q = self.cli("quote", *args)
+            self.assertEqual(q["estimate"]["total_cny"], .30)
+            self.assertEqual(q["sample"][0]["prompt"], q["sample"][1]["prompt"])
+            self.assertEqual(self.cli("cutout", *args, expected=2)["status"], "needs_confirmation")
+            self.cli("cutout", *args, "--confirmed", "--expect", q["expect"], "--max-cost-cny", ".18", expected=2)
+            post.assert_not_called()
+            r = self.cli("cutout", *args, "--confirmed", "--expect", q["expect"], "--max-cost-cny", ".30")
+            self.assertEqual((r["status"], post.call_count), ("comparison_ready", 2))
+            self.assertTrue(Path(r["comparison"]).is_file())
+            self.assertFalse((self.out / "manifest.json").exists())
+            selected = self.cli("cutout", "--input", src, "--model", "flash", "--sizes", 256)
+            self.assertEqual((selected["network"], selected["reused"], post.call_count), (False, 1, 2))
+
+    def test_transparent_output_requires_supported_model_and_real_alpha(self):
+        src = self.image(background="tan")
+        args = ["--input", src, "--transparent", "--out", self.out, "--sizes", 256]
+        self.cli("quote", *args, "--model", "flash", expected=2)
+        self.cli("quote", *args, "--compare", expected=2)
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
+            q = self.cli("quote", *args)
+            r = self.cli("cutout", *args, "--confirmed", "--expect", q["expect"], "--max-cost-cny", ".18")
+            self.assertTrue(Path(r["results"]["first"]["transparent"]).is_file())
+            post.assert_called_once()
+
+    def test_local_default_batch_includes_originals_but_customer_zip_does_not(self):
+        for sub in ("A", "B"):
+            self.image(sub + "/同款.PNG", count=2)
+            self.image(sub + "/同款.jpg", background="white", count=2)
+        result = self.cmd("local", "--folder", self.raw, "--recursive", "--sizes", "256",
+                          "--out", self.out, "--count", 2)
+        self.assertEqual(result["results"]["total"], 4)
+        self.assertTrue(result["results"]["complete"], result)
+        self.assertEqual(len(list((self.out / "white").rglob("*.png"))), 4)
+        self.assertEqual(len(list((self.out / "originals").rglob("*.*"))), 4)
+        pack = self.root / "成品.zip"
+        no = self.cli("audit", "--out", self.out, "--pack", pack, expected=2)
+        self.assertFalse(no["delivery_ready"])
+        self.assertFalse(pack.exists())
+        doc = self.cli("audit", "--out", self.out, "--reviewed", "--pack", pack)
+        self.assertTrue(doc["zip_checked"])
+        with zipfile.ZipFile(pack) as z:
+            self.assertEqual(len(z.namelist()), 6)
+            self.assertTrue(all(n.startswith(("white/", "alpha/")) for n in z.namelist()))
+        pack = self.root / "备份.zip"
+        checked = self.cli("audit", "--out", self.out, "--reviewed", "--pack", pack, "--include-originals")
+        self.assertEqual(checked["packed_files"], 10)
+        self.assertTrue(checked["delivery_ready"])
+        self.image("追加.png")
+        self.assertFalse(self.cli("audit", "--out", self.out, "--reviewed", expected=2)["complete"])
+
+    def test_changed_manifests_content_or_extras_never_pack(self):
+        src = self.image()
+        self.cmd("local", "--input", src, "--sizes", "256", "--out", self.out)
+        pack = self.root / "not-ready.zip"
+        args = ["audit", "--out", self.out, "--reviewed", "--pack", pack]
+        for path in (src, self.out / "manifest.json", next((self.out / "white").rglob("*.png"))):
+            data = path.read_bytes()
+            path.write_bytes(b"{}")
+            self.cli(*args, expected=2)
+            self.assertFalse(pack.exists())
+            path.write_bytes(data)
+        (self.out / "white" / "extra.png").write_bytes(src.read_bytes())
+        self.assertEqual(self.cli(*args, expected=2)["unexpected_total"], 1)
+        self.assertFalse(pack.exists())
+
+    def test_reviewed_master_is_bound_to_content_and_requires_verification(self):
+        master = self.image("approved.png")
+        orig = self.image(background="#514C49")
+        args = ["remember", "--input", orig, "--master", master]
+        with self.assertRaises(ValueError):
+            self.cmd(*args)
+        self.cmd(*args, "--reviewed", "--angle", -3)
+        other = self.root / "新名字.png"
+        other.write_bytes(orig.read_bytes())
+        q = self.cmd("quote", "--input", other)
+        self.assertEqual(q["by_kind"], {"reviewed": 1})
+        self.assertEqual(q["new_cost_cny"], "0.00")
+        next(recognize.home_ok().rglob("master.png")).write_bytes(b"bad")
+        with self.assertRaises(ValueError):
+            self.cmd("quote", "--input", other)
+
+    def test_existing_edited_candidates_require_zoom_and_audit(self):
+        src = self.image("格纹.PNG", background="gray")
+        candidate = self.root / "无字.png"
+        synthetic(background="white").save(candidate)
+        result = self.cmd("local", "--input", src, "--candidate", candidate,
+                          "--issue", "text", "--out", self.out, "--sizes", 256)
+        self.assertEqual(result["results"]["detail_required"], 1)
+        self.assertFalse(self.cmd("audit", "--out", self.out, "--reviewed")["delivery_ready"])
+        info = self.cli("detail", "--out", self.out, "--id", 1, "--box", "100,110,40,30",
+                        "--source-box", "100,110,40,30", "--zoom", 8)
+        with Image.open(info["comparison"]) as im:
+            self.assertEqual(im.size, (656, 240))
+        self.assertTrue(self.cmd("audit", "--out", self.out, "--reviewed")["delivery_ready"])
+        Path(info["comparison"]).write_bytes(b"changed")
+        self.assertFalse(self.cmd("audit", "--out", self.out, "--reviewed")["delivery_ready"])
+
+    def test_ark_confirm_mock_finish_then_combine_with_local(self):
+        src = self.image("A/原图.png", background="#556677")
+        self.image("B/原图.png")
+        local = self.root / "local"
+        args = ["--input", src, "--out", self.root / "edited.png", "--subject", "insulated mug",
+                "--keep", "raised flower, handle", "--meta", self.root / "receipt.jsonl"]
+        quote = self.cli("refine", *args, "--dry-run")
+        self.assertEqual(quote["estimate"]["total_cny"], .18)
+        self.assertNotIn("fringe", quote["prompt"].lower())
+        self.assertIn("sewn labels", quote["prompt"])
+        response = successful_doc()
+        blob = pictures.image_bytes(synthetic(background="white", width=1600))
+        response["data"][0]["b64_json"] = base64.b64encode(blob).decode()
+        with patch.object(arkgen.urllib.request, "urlopen",
+                          return_value=FakeHTTPResponse(json.dumps(response).encode())) as post:
+            self.cli("refine", *args, expected=2)
+            post.assert_not_called()
+            self.cli("refine", *args, "--confirmed", "--expect", quote["expect"], "--max-cost-cny", ".18")
+            post.assert_called_once()
+        finish = self.cli("finish", "--out", self.out, "--sizes", 256, "--", *args)
+        self.assertEqual(finish["generated_verified"], 1)
+        self.cli("detail", "--out", self.out, "--id", 1, "--box", "90,110,50,40",
+                 "--source-box", "80,110,50,40")
+        self.cmd("local", "--folder", self.raw / "B", "--out", local, "--sizes", 256)
+        together = self.root / "combined"
+        command = ["combine", "--folder", self.raw, "--recursive", "--out", together, "--from", local]
+        missing = self.cli(*command, expected=2)
+        self.assertEqual(missing["missing"], ["A/原图.png"])
+        self.assertFalse(together.exists())
+        with self.assertRaises(ValueError):
+            self.cmd(*command, self.out, self.out)
+        combined = self.cli(*command, self.out)
+        self.assertTrue(combined["complete"], combined)
+        self.assertEqual(combined["total"], 2)
+        self.assertEqual(combined["detail_needed_total"], 0)
+        self.assertFalse(combined["delivery_ready"])
+        self.assertTrue(self.cmd("audit", "--out", together, "--reviewed")["delivery_ready"])
+        self.assertEqual((together / "originals/A/原图.png").read_bytes(), src.read_bytes())
+        (self.root / "edited.png").write_bytes(b"truncated")
+        self.cli("finish", "--out", self.root / "bad", "--", *args, expected=2)
+
+    def test_inventory_blocks_intermediate_missing_or_changed_originals(self):
+        a = self.image()
+        b = self.image("duplicate.png")
+        c = self.cli("inspect", "--folder", self.raw, "--no-sheets")
+        args = ["--folder", self.raw, "--inventory", c["inventory"]]
+        group = self.cmd("local", "--input", a, "--sizes", 256)
+        part = group["results"]["out"]
+        self.assertEqual(self.cmd("quote", *args)["to_generate"], 0)
+        b.unlink()
+        for command in (["combine", *args, "--out", self.out, "--from", part],
+                        ["quote", *args], ["cutout", *args], ["local", *args]):
+            with self.assertRaisesRegex(ValueError, "预检"):
+                self.cmd(*command)
+        self.image("duplicate.png", color="green")
+        with self.assertRaises(ValueError):
+            self.cmd("local", *args)
+
+    def test_cutout_timeout_remains_pending_no_repost_or_fake_zero(self):
+        src = self.image(background="#958488")
+        args = ["--input", src, "--out", self.out, "--sizes", 256]
+        q = self.cmd("quote", *args)
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=TimeoutError()) as post:
+            result = self.cli("cutout", *args, "--confirmed", "--expect", q["expect"],
+                              "--max-cost-cny", ".18", expected=2)
+            self.assertEqual(result["pending"], 1)
+            self.assertIsNone(result["new_cost_cny"])
+            self.assertFalse(self.out.exists())
+            self.cli("quote", *args, expected=2)
+            self.assertEqual(self.cli("ark", "pending")["pending"], 1)
+            post.assert_called_once()
+
+    def test_marks_do_not_store_recognized_text_or_silently_approve_product(self):
+        src = self.image()
+        self.cmd("local", "--input", src, "--out", self.out, "--sizes", "256")
+        hints = {"available": True, "regions": [{"kind": "barcode", "box": [4, 5, 40, 20]}]}
+        with patch.object(recognize, "vision_binary", return_value="stub"), \
+                patch.object(recognize, "classify", return_value=hints):
+            q = self.cmd("audit", "--out", self.out, "--marks", "--reviewed")
+        self.assertFalse(q["delivery_ready"])
+        self.assertEqual(q["detail_needed"], [1])
+        self.assertEqual(q["marks"]["possible_marks"], 1)
+        self.assertEqual(q["marks"]["sample"][0]["regions"], hints["regions"])
+        self.assertFalse(self.cmd("audit", "--out", self.out, "--reviewed")["delivery_ready"])
+        with patch.object(recognize, "vision_binary", return_value=None):
+            result = self.cli("inspect", "--input", src, "--marks", "--no-sheets")
+        self.assertEqual((result["marks"]["status"], result["marks"]["scanned"]), ("unavailable", 0))
+
+    def test_estimate_with_no_key_is_not_permission_or_zero_price(self):
+        src = self.image(background="tan")
+        with patch.dict(os.environ, {"ARK_API_KEY": ""}):
+            for option, price in ((["--model", "flash"], .12), (["--model", "5.5"], .18),
+                                  (["--compare"], .30)):
+                q = self.cli("quote", "--input", src, *option)
+                self.assertIsNone(q["expect"])
+                self.assertIn("隐藏输入框", q["next"])
+                self.assertEqual((q["charged_now_cny"], q["estimated_cost_cny"]), ("0.00", price))
+                self.assertTrue(q["confirmation_required"])
+                self.assertFalse(q["network"])
+                self.assertEqual(q["images_sent"], 0)
+
+    def test_setup_rejects_empty_ark_file_and_reports_missing_key(self):
+        with patch.dict(os.environ, {"ARK_API_KEY": ""}):
+            Path(os.environ["ECOMMERCE_ARK_KEY_FILE"]).write_text("{}")
+            setup = self.cli("setup")
+            self.assertFalse(setup["ark_api"]["configured"])
+            self.assertFalse(setup["key_configured"])
+            self.assertIn("API Key", setup["next"])
+            self.assertFalse(setup["network"])
+
+
+if __name__ == "__main__":
+    unittest.main()

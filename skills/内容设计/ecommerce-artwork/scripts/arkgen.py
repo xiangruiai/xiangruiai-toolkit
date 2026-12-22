@@ -1,26 +1,14 @@
 #!/usr/bin/env python3
-"""电商美工 · 火山方舟 Seedream 生成式重绘 CLI（单图/批量/计划文件）。
+"""电商美工 · 火山方舟 Seedream 可选生成式精修。
 
-用法（从技能目录运行）：
   python3 -B scripts/arkgen.py models
   python3 -B scripts/arkgen.py estimate --size 1600x1600 --batches 100
-  python3 -B scripts/arkgen.py generate --input orig.jpg --out gen.png \\
-      --subject "plaid wool scarf" --remove "paper tag; wooden floor" \\
-      --keep "same plaid pattern, folds and colors" --fringe "fringe"
-  python3 -B scripts/arkgen.py generate --plan plan.jsonl --out-dir gen/ \\
-      --meta gen/meta.jsonl --skip-existing --max-cost-cny 200
+  python3 -B scripts/arkgen.py generate --input orig.jpg --out gen.png --subject "a pair of slippers" --dry-run
+  python3 -B scripts/arkgen.py generate --plan plan.jsonl --meta gen/meta.jsonl --skip-existing --dry-run
 
-量产（--plan JSONL/CSV）：
-- 每行一张唯一图：input（必填）、prompt 或 subject、remove、keep、label、fringe、extra、
-  out（可选）、model、size、background、skip。
-- 与 --meta 联用：同输入+同提示词+同模型尺寸的成功记录会直接复用旧图，不重复扣费；
-  已存在输出可用 --skip-existing 断点续跑；--max-cost-cny（默认 50 元，0=不限）在发请求前拦截超预算批次。
-
-红线：
-- 这是本技能唯一允许联网与计费的脚本；调用前先 estimate 并把“张数 × 单价 × 人民币”报给用户确认。
-- API Key 只从环境变量 ARK_API_KEY 或本机凭据文件读取，不写入技能包、日志、交付目录，也绝不打印。
-- watermark 恒为 false；不做本地抠图/matting；生成结果必须再走 finalize.py 对齐、纯白归一与 6–8x 验收。
-- 计费按响应 data[].size 的实际像素档位（5.5：≤261 万 0.13 元、≤463 万 0.23 元、≤830 万 0.52 元），另加输入图 0.05 元/张。
+先按实际参数预演，将上传内容、张数、单价和总额交给用户确认。收费执行时将
+--dry-run 换成 --confirmed --expect <本次码> --max-cost-cny <已确认上限>。
+命令不会验证用户是否在对话中确认。超时或回执异常先用 pending 查账，禁止盲目重发。
 """
 
 import argparse
@@ -29,29 +17,49 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import re
+import secrets
+import sqlite3
+import stat
 import sys
+import tempfile
+import threading
 import time
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
+import regions
+from ark_ledger import ArkError, QUOTE_TTL, digest, fingerprint, open_ledger, private_dir
+
+
 DEFAULT_MODEL = "doubao-seedream-5-5-261028"
+FLASH_MODEL = "doubao-seedream-5-0-flash-260915"
 ENDPOINT = "https://ark.cn-beijing.volces.com/api/v3/images/generations"
 DEFAULT_SIZE = "1600x1600"
 DEFAULT_CONCURRENCY = 4
-DEFAULT_MAX_COST_CNY = 50.0
 PREVIEW_ROWS = 5
 MAX_ERROR_ROWS = 50
-MAX_INPUT_ASPECT = 16.0
+MAX_INPUT_BYTES = 30 * 1024 * 1024
+MAX_RESULT_BYTES = 80 * 1024 * 1024
+MAX_INPUT_ASPECT = 16
+PRESETS = {"1K": 1024, "1.5K": 1536, "2K": 2048}
 
+# https://docs.volcengine.com/docs/ark/model-pricing?lang=zh
+# https://docs.volcengine.com/docs/ark/image-generation-api?lang=zh
 # 官方基础价（元，2026-12-22 核对；实际扣费以火山方舟账单为准）。
 # output_tiers: [(像素上限, 元/张, 档位说明)]；上限 None 表示不分档按张计费。
 MODELS = {
-    "doubao-seedream-5-5-261028": {
+    DEFAULT_MODEL: {
         "label": "Seedream 5.5",
         "input_image_cny": 0.05,
         "first_input_free": False,
@@ -62,49 +70,18 @@ MODELS = {
         ],
         "max_ref_images": 10,
         "transparent": "支持文生/图生 RGBA，须 output_format=png",
-        "notes": "最新模型：多轮精准编辑、原生透明底、图层拆分、富文本 OCR；单图编辑默认首选。",
+        "notes": "本脚本默认使用单图编辑，支持原生透明底。",
     },
-    "doubao-seedream-5-0-pro-260628": {
-        "label": "Seedream 5.0 pro",
-        "input_image_cny": 0.02,
-        "first_input_free": True,
-        "output_tiers": [
-            (2610000, 0.30, "<=261万像素"),
-            (4630000, 0.60, "261万-463万像素"),
-        ],
-        "max_ref_images": 10,
-        "transparent": "图生 RGBA 仅支持单张透明参考图",
-        "notes": "首张输入免费、第 2 张起 0.02；支持标准+极速提示词优化；单张成本高于 5.5。",
-    },
-    "doubao-seedream-5-0-flash-260915": {
-        "label": "Seedream 5.0 flash",
+    FLASH_MODEL: {
+        "label": "Seedream 5.0 Flash",
         "input_image_cny": 0.0,
         "first_input_free": True,
         "output_tiers": [(None, 0.12, "按张（输入免费）")],
         "max_ref_images": 10,
-        "transparent": "不支持图生 RGBA（见官方文档）",
-        "notes": "量产最低价候选；实测流苏/纹理稳定性低于 5.5（0.12 vs 0.18 元/张差 6 分钱），仅在预算极度敏感的大批量作备选。",
-    },
-    "doubao-seedream-4-0-20260415": {
-        "label": "Seedream 4.0",
-        "input_image_cny": 0.0,
-        "first_input_free": True,
-        "output_tiers": [(None, 0.20, "按张")],
-        "max_ref_images": 14,
-        "transparent": "图生 RGBA 需输入带透明且仅 1 张参考图",
-        "notes": "上一代老档；支持 sequential_image_generation（组图）与流式；本技能主流程不依赖组图。",
+        "transparent": "仅可用一张确含透明或半透明像素的参考图生成透明 PNG。",
+        "notes": "按图计费。",
     },
 }
-
-EXT_MIME = {
-    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-    ".webp": "image/webp", ".bmp": "image/bmp", ".tif": "image/tiff", ".tiff": "image/tiff",
-}
-MAX_INPUT_BYTES = 30 * 1024 * 1024
-
-
-class ArkError(Exception):
-    pass
 
 
 class SafeParser(argparse.ArgumentParser):
@@ -112,48 +89,54 @@ class SafeParser(argparse.ArgumentParser):
         self.exit(2, "参数无效。请看 --help。\n")
 
 
-# ---------------------------------------------------------------- 凭据
-
 def key_candidates():
-    env_file = os.environ.get("ECOMMERCE_ARK_KEY_FILE")
-    paths = []
-    if env_file:
-        paths.append(Path(env_file).expanduser())
-    paths.extend([
-        Path.home() / ".workbuddy" / "credentials" / "ark.json",
-        Path.home() / ".config" / "ecommerce-artwork" / "ark.json",
-    ])
-    return paths
+    override = os.environ.get("ECOMMERCE_ARK_KEY_FILE", "").strip()
+    if override:
+        return [Path(override).expanduser()]
+    return [Path.home() / ".workbuddy" / "credentials" / "ark.json",
+            Path.home() / ".config" / "ecommerce-artwork" / "ark.json"]
+
+
+def _valid_key(value):
+    if isinstance(value, str):
+        value = value.strip()
+        if (re.fullmatch(r"[!-~]+", value) and value.lower() not in ("null", "false", "true", "none")
+                and not value.startswith(("{", "[", '"', "'", "#"))):
+            return value
+    return None
 
 
 def _read_key_file(path):
     try:
-        text = path.read_text("utf8").strip()
-    except OSError:
+        if not path.is_file() or path.stat().st_size > 65536:
+            return None
+        text = path.read_text("utf-8-sig").strip()
+    except (OSError, UnicodeError):
         return None
-    if not text:
-        return None
-    if text.startswith("{"):
+    if text.startswith(("{", "[", '"')):
         try:
             doc = json.loads(text)
         except ValueError:
             return None
-        val = doc.get("api_key") or doc.get("ARK_API_KEY")
-        return val.strip() if isinstance(val, str) and val.strip() else None
+        if isinstance(doc, dict):
+            return _valid_key(doc.get("api_key")) or _valid_key(doc.get("ARK_API_KEY"))
+        return None
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("ARK_API_KEY="):
             line = line.split("=", 1)[1].strip().strip("\"'")
-        return line or None
+        elif "=" in line.rstrip("="):
+            return None
+        return _valid_key(line)
     return None
 
 
 def resolve_key():
-    env = os.environ.get("ARK_API_KEY", "").strip()
-    if env:
-        return env, "env:ARK_API_KEY"
+    value = _valid_key(os.environ.get("ARK_API_KEY"))
+    if value:
+        return value, "env:ARK_API_KEY"
     for path in key_candidates():
         value = _read_key_file(path)
         if value:
@@ -161,953 +144,1081 @@ def resolve_key():
     return None, None
 
 
-# ---------------------------------------------------------------- 价表与估算
-
 def norm_model(model_id):
-    return (model_id or "").strip()
+    value = (model_id or "").strip().lower()
+    if value in MODELS:
+        return value
+    name = re.sub(r"[\s_-]+", "-", value).removeprefix("seedream-")
+    if name in {"5.5", "5-5"}:
+        return DEFAULT_MODEL
+    if name in {"flash", "5.0-flash", "5-0-flash", "5.0flash"}:
+        return FLASH_MODEL
+    return value
+
+
+def dimensions(size):
+    s = str(size or "").strip().upper().replace("×", "X")
+    if s in PRESETS:
+        return PRESETS[s], PRESETS[s]
+    match = re.fullmatch(r"([0-9]{1,6})\s*[X*]\s*([0-9]{1,6})", s)
+    return tuple(map(int, match.groups())) if match else None
 
 
 def size_to_pixels(size):
-    """把官方 size 写法折成约定像素数，用于下单前估算；None 表示无法解析。"""
-    if not size:
-        return 2048 * 2048  # 5.5 默认 2K
-    s = str(size).strip().lower().replace("×", "x")
-    presets = {"1k": 1024 * 1024, "1.5k": 1536 * 1536, "2k": 2048 * 2048}
-    if s in presets:
-        return presets[s]
-    m = re.match(r"^(\d+)\s*[x*]\s*(\d+)$", s)
-    if m:
-        return int(m.group(1)) * int(m.group(2))
-    return None
+    dims = dimensions(size)
+    return dims[0] * dims[1] if dims and min(dims) > 0 else None
+
+
+def checked_size(model, size):
+    model = norm_model(model)
+    if model not in MODELS:
+        raise ArkError("仅支持 Seedream 5.5 和 Seedream 5.0 Flash，其他模型不能报价或提交。")
+    dims = dimensions(size)
+    if not dims or min(dims) <= 0 or max(dims) > MAX_INPUT_ASPECT * min(dims):
+        raise ArkError("尺寸无效。请给受支持的分辨率或宽x高，宽高比需在 1:16 到 16:1 之间。")
+    preset = str(size).strip().upper()
+    limit = 8294400 if model == DEFAULT_MODEL else 4624220
+    if not 921600 <= dims[0] * dims[1] <= limit:
+        raise ArkError(f"输出尺寸超范围，本模型允许 921600 至 {limit} 像素。")
+    return preset if preset in PRESETS else f"{dims[0]}x{dims[1]}"
 
 
 def tier_price(model_id, pixels):
-    """返回 (元/张, 档位说明)；未知模型或无法解析返回 (None, None)。"""
-    spec = MODELS.get(model_id)
-    if not spec or not pixels:
-        return None, None
-    tiers = spec["output_tiers"]
-    for limit, price, name in tiers:
-        if limit is None or pixels <= limit:
-            return price, name
-    limit, price, name = tiers[-1]
-    return price, name
+    spec = MODELS.get(norm_model(model_id))
+    if spec and pixels and pixels > 0:
+        for limit, price, name in spec["output_tiers"]:
+            if limit is None or pixels <= limit:
+                return price, name
+    return None, None
 
 
 def estimate_cost(model_id, n_inputs, n_outputs=1, size=None):
+    model_id = norm_model(model_id)
     spec = MODELS.get(model_id)
-    pixels = size_to_pixels(size)
-    if spec is None:
-        return {
-            "known_model": False,
-            "model": model_id,
-            "total_cny": None,
-            "note": "模型不在内置价表内，无法估算；请查火山方舟官方价格后再报价。",
-        }
+    try:
+        size = checked_size(model_id, size)
+        if not 1 <= n_inputs <= spec["max_ref_images"] or n_outputs < 1:
+            raise ArkError(f'每次需要 1 至 {spec["max_ref_images"]} 张参考图，输出张数须为正整数。')
+        pixels = size_to_pixels(size)
+        unit, tier_name = tier_price(model_id, pixels)
+        if unit is None:
+            raise ArkError("无法核对该档位价格，禁止提交。")
+    except ArkError as exc:
+        return {"known_model": spec is not None, "model": model_id, "total_cny": None, "note": str(exc)}
     billed_inputs = max(0, n_inputs - 1) if spec["first_input_free"] else n_inputs
-    inputs_cny = round(billed_inputs * spec["input_image_cny"], 4)
-    unit, tier_name = tier_price(model_id, pixels)
-    outputs_cny = None if unit is None else round(n_outputs * unit, 4)
-    total = None if outputs_cny is None else round(inputs_cny + outputs_cny, 4)
+    inputs_cny = round(billed_inputs * spec["input_image_cny"], 2)
+    outputs_cny = round(n_outputs * unit, 2)
     return {
-        "known_model": True,
-        "model": model_id,
-        "label": spec["label"],
-        "size": size,
-        "output_pixels": pixels,
-        "output_tier": tier_name,
-        "output_unit_cny": unit,
-        "input_images": n_inputs,
-        "billed_input_images": billed_inputs,
-        "inputs_cny": inputs_cny,
-        "output_images": n_outputs,
-        "outputs_cny": outputs_cny,
-        "total_cny": total,
-        "note": "按官方基础价（元）估算，不含账户折扣；实际按响应 data[].size 的像素档位结算，以账单为准。",
+        "known_model": True, "model": model_id, "label": spec["label"],
+        "size": size, "output_pixels": pixels, "output_tier": tier_name, "output_unit_cny": unit,
+        "input_images": n_inputs, "billed_input_images": billed_inputs, "inputs_cny": inputs_cny,
+        "output_images": n_outputs, "outputs_cny": outputs_cny,
+        "total_cny": round(inputs_cny + outputs_cny, 2),
+        "note": "按官方基础价估算，不含折扣。最终费用以方舟账单为准。",
     }
 
 
-# ---------------------------------------------------------------- 提示词模板
-
-DEFAULT_REMOVE = "any other objects, props, tags, cards, strings, beads, hands or background items"
-DEFAULT_KEEP = "same material, same pattern, same colours, same proportions"
-DEFAULT_LABEL = (
-    "All sewn labels / printed marks on the {subject} must be plain blank: completely empty "
-    "fabric in the label's own colour with no letters, no numbers, no logo, no symbols and no "
-    "printed text at all; do not draw any text anywhere in the image."
-)
-BG_LINE = "Background must be uniform pure white #FFFFFF, no shadow, no gray cast, no halo, no extra objects."
+def _cap(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not re.fullmatch(r"(?:[0-9]{1,14}(?:\.[0-9]{0,8})?|\.[0-9]{1,8})", text) or Decimal(text) <= 0:
+        raise ArkError("--max-cost-cny 必须是明确、有限、正数的人民币上限，0 不能关闭预算。")
+    return Decimal(text)
 
 
-def _split_items(text):
-    if not text:
-        return []
-    parts = re.split(r"[;；\n]", str(text))
-    return [p.strip().rstrip(".") for p in parts if p.strip()]
+# The same finish standard applies to all product categories.
+LABEL_LINES = {
+    "clean": (
+        "Remove all text naturally across the entire product and image, including letters, digits, "
+        "Chinese characters, brand lettering, wordmarks, printed text, prices, barcode numbers, "
+        "pseudo-characters and partial strokes. Leave no letters, no numbers and no new writing. "
+        "Keep sewn labels and care labels, their original shape, borders and stitching intact. "
+        "Restore naturally blank label faces using the same material, weave and color. Continue "
+        "the underlying texture seamlessly, without solid patches, blur, smears or pixelation."
+    ),
+    "preserve": (
+        "Unless specifically listed for editing below, preserve all original text, logos, trademarks, "
+        "printed marks and sewn labels exactly. Do not alter, erase or invent characters."
+    ),
+}
+TAG_LINES = {
+    "clean": (
+        "Remove external hangtags, retail paper tags and price cards completely, including only the "
+        "fasteners, strings and beads used solely to attach those tags. Remove all brand logos, "
+        "including text-free emblems, graphic trademarks, monograms, brand stickers, branded badges, "
+        "brand-only patches and embossed or engraved brand marks. Remove only the branding on "
+        "functional hardware and integral sewn labels. Restore the product surface "
+        "or background underneath naturally. Remove every layer of stacked or partly hidden retail tags, "
+        "including backing cards, plastic fasteners, pins, loops and tag shadows. Reconnect the visible "
+        "weave, pile, print, folds and silhouette using adjacent evidence. Leave no blank hanging cards. "
+        "Remove non-product marketing overlays even when textless or crossing the product: corner badges, "
+        "flame and sparkle effects, promo banners, stickers, borders, floating icons and callouts, including "
+        "the whole graphic, its backing, glow and shadow. Remove disposable packing bands, paper sleeves "
+        "and ties used only for packaging. Keep real decorative motifs and do not erase actual product "
+        "details beneath or beside overlays. Keep functional straps, "
+        "laces, cords, decorative beads and genuine product accessories."
+    ),
+    "preserve": "Keep hanging tags, cards and their attachments intact unless explicitly listed for removal.",
+}
+BG_LINES = {
+    "opaque": "Use a uniform pure white #FFFFFF background with no shadows, gray cast or halos.",
+    "transparent": "Use a fully transparent background (RGBA, alpha zero outside the product). "
+                   "Preserve natural soft edges. Do not paint a solid backdrop or a checkerboard.",
+    "auto": "Isolate the product against a clean background appropriate to the requested output.",
+}
 
 
-def build_prompt(subject, remove=None, keep=None, label=None, fringe="fringe, edges", extra=None):
-    """按 references/generation.md 的固定模板拼装英文提示词。
-
-    label/fringe 传 "none" 可去掉对应句子；label 传其它自定义文本时原样插入。
-    """
+def build_prompt(subject, remove=None, keep=None, label=None, fringe=None, extra=None,
+                 background="opaque", standard="clean", view="original", zones=None):
     subject = (subject or "").strip()
     if not subject:
-        raise ArkError("需要 --subject（商品名，如 \"plaid wool scarf\"）或直接给 --prompt/--prompt-file。")
-    remove_items = _split_items(remove)
-    remove_text = "; ".join(remove_items) if remove_items else DEFAULT_REMOVE
-    keep_text = (keep or "").strip() or DEFAULT_KEEP
-
+        raise ArkError("需要 --subject 或 --prompt / --prompt-file。")
+    if standard not in LABEL_LINES or background not in BG_LINES:
+        raise ArkError("标准或背景选项无效。")
+    if view not in ("original", "flat-lay"):
+        raise ArkError("只支持 original 原摆法或 flat-lay 同款参考展开。")
+    framing = (
+        "Preserve the exact product count, positions, camera angle, proportions, material, texture, "
+        "folds and original colors. Preserve the original pose and keep a folded item folded. "
+        "Do not move, rotate, zoom, crop, mirror or recompose the products."
+        if view == "original" else
+        "The user requests a flat lay. Use the verified view of the same product in image 2 to unfold "
+        "the garment. Match that reference for the full outline, seams and visible construction. "
+        "Keep the exact product count, identity, color, print scale, pattern alignment, material and "
+        "hardware of image 1. Do not combine variants or create a second product."
+    )
     lines = [
-        "Edit image 1 into a clean professional pure-white-background e-commerce product photo "
-        f"showing ONLY the {subject}.",
-        f"Remove completely: {remove_text}; everything that is not the {subject} itself.",
-        f"The {subject} must remain exactly the same product: {keep_text}; do not move, rotate, "
-        "zoom, crop, mirror or recompose it; keep identical framing.",
+        f"Edit image 1 into a professional e-commerce product photo showing ONLY the {subject}.",
+        framing,
+        "Keep non-text graphics, patterns and appliqués that are ordinary decoration, every separate or "
+        "detachable component and genuine accessories. Keep complete outlines. Do not invent details.",
+        TAG_LINES[standard],
     ]
-    if label is None or str(label).strip().lower() != "none":
-        label_text = (label or "").strip()
-        if not label_text or label_text.lower() == "auto":
-            label_text = DEFAULT_LABEL.format(subject=subject)
-        elif "{subject}" in label_text:
-            label_text = label_text.replace("{subject}", subject)
-        lines.append(label_text)
-    if fringe is None or str(fringe).strip().lower() != "none":
-        lines.append(
-            f"Keep the silhouette, corners, edges and {str(fringe).strip()} complete and natural, "
-            "with individual strands and soft tapered tips; do not shorten, cut, blunt, clump or fuse them."
-        )
-    lines.append(BG_LINE)
-    if extra and str(extra).strip():
-        lines.append(str(extra).strip())
+    if zones:
+        lines.append("Check these regions of image 1 individually: " + ", ".join(zones)
+                     + ". Apply the editing rules only to the specified non-product elements. "
+                     "Do not clear whole regions, cut off corners or crop the product.")
+    lines.append(LABEL_LINES[standard])
+    label = (label or "").strip()
+    if label.lower() not in ("", "none", "auto"):
+        lines.append(label.replace("{subject}", subject))
+    if remove and remove.strip():
+        lines.append("Remove completely: " + remove.strip())
+    if keep and keep.strip():
+        lines.append("Specifically retain: " + keep.strip())
+    if fringe and fringe.strip().lower() != "none":
+        lines.append(f"Keep the {fringe.strip()} complete and natural, with separate fine strands "
+                     "and soft tapered tips. Do not shorten or fuse them.")
+    lines.append(BG_LINES[background])
+    if extra and extra.strip():
+        lines.append(extra.strip())
     return "\n".join(lines)
 
 
-def resolve_prompt(args):
-    if args.prompt and args.prompt_file:
+def _prompt(opts, base, protected):
+    if opts.prompt and opts.prompt_file:
         raise ArkError("--prompt 与 --prompt-file 只能给一个。")
-    if args.prompt_file:
-        path = Path(args.prompt_file).expanduser()
-        if not path.is_file():
-            raise ArkError(f"找不到提示词文件：{path}")
-        text = path.read_text("utf8").strip()
-        if not text:
-            raise ArkError("提示词文件为空。")
-        return text, "file:" + str(path)
-    if args.prompt:
-        text = args.prompt.strip()
-        if not text:
-            raise ArkError("--prompt 为空。")
-        return text, "inline"
-    text = build_prompt(
-        args.subject, remove=args.remove, keep=args.keep, label=args.label,
-        fringe=args.fringe, extra=args.extra,
-    )
-    return text, "template"
+    if opts.prompt or opts.prompt_file:
+        source = "inline"
+        text = opts.prompt
+        if opts.prompt_file:
+            path = _at(base, opts.prompt_file)
+            if not path.is_file():
+                raise ArkError(f"找不到提示词文件：{path}")
+            if any(path.resolve() == p.resolve() or (p.is_file() and p.samefile(path))
+                   for p in key_candidates()):
+                raise ArkError("凭据文件不能用作提示词。")
+            protected.add(path.resolve())
+            text = path.read_text("utf-8-sig")
+            source = "file:" + str(path)
+        if not text.strip():
+            raise ArkError("提示词为空。")
+        # Even a custom plan row must carry the selected finish standard.
+        contract = build_prompt(opts.subject or "original product(s)", opts.remove, opts.keep,
+                                opts.label, opts.fringe, opts.extra, opts.background, opts.standard, opts.view, opts.zones)
+        return text.strip() + "\n" + contract, source
+    return build_prompt(opts.subject, opts.remove, opts.keep, opts.label, opts.fringe,
+                        opts.extra, opts.background, opts.standard, opts.view, opts.zones), "template"
 
 
-# ---------------------------------------------------------------- 计划、校验与小工具
+# ------------------------------- Images and transport
 
-def _truthy(value):
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in {"1", "true", "yes", "y", "on", "是", "跳过", "skip"}
+class Rejected(ArkError):
+    """A provider response explicitly refusing the request."""
 
 
-def _sha1_text(text):
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()
-
-
-def _file_md5(path):
-    h = hashlib.md5()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _atomic_write_bytes(dest, blob):
-    """先写同目录临时文件再原子替换，避免中断后留下半截文件被当成已完成。"""
-    dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.part-{os.getpid()}-{time.time_ns()}")
+def _rate_limited(exc):
     try:
-        with open(tmp, "wb") as fh:
-            fh.write(blob)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+        doc = json.loads(exc.read(16384))
+        code = doc["error"]["code"]
+        return isinstance(code, str) and code.split(".")[0] in {
+            "RateLimit", "RateLimitExceeded", "TooManyRequests", "RequestLimitExceeded",
+            "AccountImagePerMinuteLimitExceeded", "ModelImagePerMinuteLimitExceeded",
+        } and not doc.get("data") and not doc.get("usage")
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        return False
 
 
-def image_kind(blob):
-    if blob[:8] == b"\x89PNG\r\n\x1a\n":
-        return "png"
-    if blob[:3] == b"\xff\xd8\xff":
-        return "jpeg"
-    return None
+def _remember_request_id(receipt, response, key):
+    headers = getattr(response, "headers", None) or {}
+    rid = headers.get("X-Request-Id") or headers.get("X-Tt-Logid")
+    if (receipt is not None and isinstance(rid, str) and key not in rid
+            and re.fullmatch(r"[A-Za-z0-9._-]{4,128}", rid)):
+        receipt["provider_request_id"] = rid
 
 
-def _jpeg_dimensions(blob):
-    i, n = 2, len(blob)
-    while i + 9 < n:
-        if blob[i] != 0xFF:
-            i += 1
-            continue
-        marker = blob[i + 1]
-        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
-            i += 2
-            continue
-        if i + 4 > n:
-            return None
-        seglen = int.from_bytes(blob[i + 2:i + 4], "big")
-        if seglen < 2:
-            return None
-        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-            if i + 9 <= n:
-                h = int.from_bytes(blob[i + 5:i + 7], "big")
-                w = int.from_bytes(blob[i + 7:i + 9], "big")
-                return (w, h)
-            return None
-        i += 2 + seglen
-    return None
-
-
-def image_dimensions(blob):
-    info = _png_info(blob)
-    if info and info.get("width") and info.get("height"):
-        return info["width"], info["height"]
-    if blob[:3] == b"\xff\xd8\xff":
-        return _jpeg_dimensions(blob)
-    return None
-
-
-def load_plan_rows(path):
-    """读取 --plan：JSONL / JSON 数组 / CSV（带表头，逗号分隔）。"""
-    p = Path(path).expanduser()
-    if not p.is_file():
-        raise ArkError(f"找不到计划文件：{p}")
-    text = p.read_text("utf-8-sig")
-    if p.suffix.lower() == ".csv":
-        rows = [dict(r) for r in csv.DictReader(io.StringIO(text))]
-    else:
-        stripped = text.strip()
-        if not stripped:
-            raise ArkError(f"计划文件为空：{p}")
-        if stripped.startswith("["):
-            try:
-                rows = json.loads(stripped)
-            except ValueError as exc:
-                raise ArkError(f"计划文件 JSON 解析失败：{exc}")
-        else:
-            rows = []
-            for no, line in enumerate(stripped.splitlines(), 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rows.append(json.loads(line))
-                except ValueError as exc:
-                    raise ArkError(f"计划第 {no} 行 JSON 解析失败：{exc}")
-    if not isinstance(rows, list) or not rows:
-        raise ArkError("计划文件没有有效行。")
-    cleaned = []
-    for i, row in enumerate(rows, 1):
-        if not isinstance(row, dict):
-            raise ArkError(f"计划第 {i} 行不是对象（每行需为一张图的参数）。")
-        cleaned.append({str(k): ("" if v is None else v) for k, v in row.items()})
-    return cleaned
-
-
-def meta_index(meta_path):
-    """从已有 meta jsonl 建“输入 MD5 + 提示词 + 模型/尺寸/背景 -> 旧输出”的复用索引。"""
-    idx = {}
-    p = Path(meta_path).expanduser()
-    if not p.is_file():
-        return idx
-    try:
-        lines = p.read_text("utf-8", errors="replace").splitlines()
-    except OSError:
-        return idx
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(row, dict) or not row.get("ok") or row.get("reused_from"):
-            continue
-        md5s = row.get("input_md5")
-        sha = row.get("prompt_sha1")
-        written = row.get("written") or []
-        req = row.get("request") or {}
-        if not md5s or not sha or not written:
-            continue
-        src = written[0].get("path") if isinstance(written[0], dict) else None
-        if not src or not Path(src).is_file():
-            continue
-        key = (tuple(md5s), sha, row.get("model"), req.get("size"), req.get("background"))
-        idx.setdefault(key, src)
-    return idx
-
-
-# ---------------------------------------------------------------- 响应与图片工具
-
-def _png_info(blob):
-    if len(blob) > 26 and blob[:8] == b"\x89PNG\r\n\x1a\n" and blob[12:16] == b"IHDR":
-        w = int.from_bytes(blob[16:20], "big")
-        h = int.from_bytes(blob[20:24], "big")
-        mode = {0: "L", 2: "RGB", 3: "P", 4: "LA", 6: "RGBA"}.get(blob[25], "?")
-        return {"width": w, "height": h, "mode": mode}
-    return None
-
-
-def _error_detail(raw):
-    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
-    try:
-        doc = json.loads(text)
-    except ValueError:
-        return text.strip()[:400] or "(无响应体)"
-    err = doc.get("error") if isinstance(doc, dict) else None
-    if isinstance(err, dict):
-        code = err.get("code") or err.get("type") or ""
-        msg = err.get("message") or str(err)
-        return f"{code} {msg}".strip()[:400]
-    return text.strip()[:400] or "(无响应体)"
-
-
-def post_generate(payload, api_key, timeout, retries, endpoint=ENDPOINT):
+def post_generate(payload, api_key, timeout, retries, on_retry=None, receipt=None):
+    """Only an explicit rate-limit rejection can trigger a second POST."""
+    if payload.get("model") not in MODELS:
+        raise ArkError("生成请求必须使用已核价的规范模型 ID。")
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": "Bearer " + api_key,
-    }
-    last = None
     for attempt in range(retries + 1):
-        req = urllib.request.Request(endpoint, data=body, method="POST", headers=headers)
+        req = urllib.request.Request(ENDPOINT, data=body, method="POST",
+                                     headers={"Content-Type": "application/json", "Accept": "application/json"})
+        req.add_unredirected_header("Authorization", "Bearer " + api_key)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-            doc = json.loads(raw.decode("utf-8"))
-            if isinstance(doc, dict) and doc.get("error"):
-                raise ArkError("接口返回错误：" + _error_detail(raw))
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                _remember_request_id(receipt, response, api_key)
+                raw = response.read(2 * MAX_RESULT_BYTES + 1)
+            doc = json.loads(raw)
+            if not isinstance(doc, dict) or doc.get("error"):
+                raise ArkError("接口回执异常，请核对方舟记录。")
             return doc
         except urllib.error.HTTPError as exc:
-            try:
-                raw = exc.read()
-            except Exception:
-                raw = b""
-            detail = _error_detail(raw)
-            if exc.code in (429, 500, 502, 503, 504) and attempt < retries:
+            with exc:
+                _remember_request_id(receipt, exc, api_key)
+                limited = exc.code == 429 and _rate_limited(exc)
+            if limited and attempt < retries:
                 time.sleep(2.0 * (attempt + 1))
+                if on_retry:
+                    on_retry()
                 continue
-            hint = ""
-            if exc.code == 401:
-                hint = "（API Key 无效、过期或未开通该模型：请检查 ARK_API_KEY 与方舟控制台开通状态）"
-            elif exc.code == 429:
-                hint = "（触发限流：默认 50 IPM，请降低 --concurrency 或稍后重试）"
-            raise ArkError(f"HTTP {exc.code}: {detail}{hint}")
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            last = exc
-            if attempt < retries:
-                time.sleep(2.0 * (attempt + 1))
-                continue
-            raise ArkError(f"网络错误：{exc}")
-    raise ArkError(f"请求失败：{last}")
+            if exc.code in (400, 401, 403, 404, 413, 415, 422) or limited:
+                hint = "请核对 ARK_API_KEY 和模型权限。" if exc.code in (401, 403) else ""
+                raise Rejected(f"HTTP {exc.code}，方舟拒绝受理。{hint}") from None
+            raise ArkError(f"HTTP {exc.code}，是否受理未知，禁止自动重发。") from None
+        except (ValueError, OSError, urllib.error.URLError):
+            raise ArkError("请求超时、连接或回执异常，是否受理未知，禁止自动重发。") from None
 
 
 def fetch_image_bytes(item, timeout):
     if item.get("b64_json"):
         try:
-            return base64.b64decode(item["b64_json"])
-        except Exception as exc:
-            raise ArkError(f"b64_json 解码失败：{exc}")
+            return base64.b64decode(item["b64_json"], validate=True)
+        except (ValueError, TypeError):
+            raise ArkError("无法解码返回的图片数据。") from None
     url = item.get("url")
-    if not url:
-        raise ArkError("响应缺少 b64_json 与 url。")
-    req = urllib.request.Request(url, headers={"User-Agent": "ecommerce-artwork/3.0"})
+    parts = urllib.parse.urlsplit(url or "")
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+        raise ArkError("响应没有可用的 HTTPS 图片地址。")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise ArkError(f"下载结果图失败（url 24 小时有效）：{exc}")
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=timeout) as response:
+            return response.read(MAX_RESULT_BYTES + 1)
+    except (ValueError, OSError, urllib.error.URLError):
+        raise ArkError("下载结果图失败，请核对方舟回执。") from None
 
 
-def flatten_on_white(blob, dest):
-    """把带透明通道的结果图合成到 #FFFFFF 并写出 PNG；需要 Pillow。"""
+def _decode(blob, *, reference=False):
     try:
         from PIL import Image
     except ImportError:
-        raise ArkError("--flatten-white 需要 Pillow，请先在已装依赖的 Python 下运行。")
-    img = Image.open(io.BytesIO(blob))
-    if img.mode in ("RGBA", "LA") or "transparency" in img.info:
-        rgba = img.convert("RGBA")
-        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        comp = Image.alpha_composite(bg, rgba).convert("RGB")
-    else:
-        comp = img.convert("RGB")
-    comp.save(dest, "PNG", optimize=True)
+        raise ArkError("校验实际图片需要 Pillow，请使用已安装依赖的 Python。") from None
+    if not blob or len(blob) > (MAX_INPUT_BYTES if reference else MAX_RESULT_BYTES):
+        raise ArkError("图片为空或超过大小上限，参考图每张不得超过 30MB。")
+    try:
+        with Image.open(io.BytesIO(blob)) as im:
+            w, h = im.size
+            fmt = im.format.lower()
+            if max(w, h) > MAX_INPUT_ASPECT * min(w, h) or min(w, h) <= 14 or w * h > 36000000:
+                raise ArkError("图片每边必须超过 14 像素，总像素不超过 36M，宽高比在 1:16 到 16:1 之间。")
+            if fmt not in ("jpeg", "png") and (not reference or fmt not in ("webp", "bmp", "tiff", "gif", "heic", "heif")):
+                raise ArkError("不支持此图片格式，返回图须为 PNG/JPEG。")
+            im.verify()
+        # verify() does not decompress the pixels, notably for JPEG and PNG.
+        if reference:
+            from pictures import opened
+            im, _, normalize = opened(blob)
+            with im:
+                alpha = "A" in im.getbands()
+                lo, hi = im.getchannel("A").getextrema() if alpha else (255, 255)
+                if hi == 0:
+                    raise ArkError("整张图片完全透明，没有可用图像。")
+                upload = _normalized_png(im) if normalize else blob
+                return {"width": im.width, "height": im.height, "format": fmt, "has_alpha": alpha,
+                        "background": "transparent" if lo < 255 else "opaque",
+                        "normalized": normalize, "upload_format": "png" if normalize else fmt,
+                        "upload_sha256": digest(upload)}
+        with Image.open(io.BytesIO(blob)) as im:
+            if getattr(im, "n_frames", 1) != 1:
+                raise ArkError("请选择单帧图片。")
+            im.load()
+            has_alpha = "A" in im.getbands() or "transparency" in im.info
+            lo, hi = im.convert("RGBA").getchannel("A").getextrema() if has_alpha else (255, 255)
+            if hi == 0:
+                raise ArkError("整张图片完全透明，没有可用图像。")
+            return {"width": w, "height": h, "format": fmt, "mode": im.mode,
+                    "background": "transparent" if lo < 255 else "opaque", "has_alpha": has_alpha}
+    except ArkError:
+        raise
+    except Exception:
+        raise ArkError("图片无法完整解码，请核对原图或 PNG/JPEG 响应。") from None
 
 
-def _ext_for(output_format):
-    return ".png" if output_format == "png" else ".jpg"
+def _valid_output(blob, job, item=None):
+    info = _decode(blob)
+    opts = job.opts
+    fmt, bg = info["format"], info["background"]
+    dims = info["width"], info["height"]
+    if fmt != opts.output_format or (opts.background != "auto" and opts.background != bg):
+        raise ArkError("结果的真实格式或透明度与请求不符。")
+    width, height = dims
+    actual = checked_size(opts.model, f"{width}x{height}")
+    if opts.size in PRESETS:
+        # The provider chooses an aspect ratio for a preset. Require the same
+        # resolution band and the quoted output price, not square dimensions.
+        nominal = size_to_pixels(opts.size)
+        ratio = width * height / nominal
+        if not 0.87 <= ratio <= 1.103 or tier_price(opts.model, width * height)[0] != job.estimate["output_unit_cny"]:
+            raise ArkError("结果分辨率或计价档位与预演不符。")
+    elif actual != opts.size:
+        raise ArkError("结果实际尺寸与指定宽高不符。")
+    if item is not None:
+        if item.get("size") is not None and dimensions(item["size"]) != dims:
+            raise ArkError("回执尺寸与解码尺寸不符。")
+        if item.get("output_format", fmt) != fmt or item.get("background", bg) != bg:
+            raise ArkError("回执格式或透明度与图片不符。")
+    return dict(info, bytes=len(blob), sha256=digest(blob))
 
 
-def _load_input(path):
-    path = Path(path).expanduser()
-    if not path.is_file():
-        raise ArkError(f"找不到输入图：{path}")
-    blob = path.read_bytes()
+def _flatten(blob):
+    from PIL import Image
+    with Image.open(io.BytesIO(blob)) as im:
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, "white")
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        out = io.BytesIO()
+        bg.save(out, "PNG")
+        return out.getvalue()
+
+
+def flatten_on_white(blob, dest):
+    _decode(blob)
+    _atomic_write(_target(Path(dest)), _flatten(blob), None)
+
+
+def _normalized_png(image):
+    from pictures import image_bytes
+    blob = image_bytes(image)
     if len(blob) > MAX_INPUT_BYTES:
-        raise ArkError(f"输入图超过 30MB 上限：{path}（{len(blob) / 1048576:.1f}MB）")
-    dims = image_dimensions(blob)
-    if dims:
-        w, h = dims
-        if w <= 0 or h <= 0 or (w / h) > MAX_INPUT_ASPECT or (h / w) > MAX_INPUT_ASPECT:
-            raise ArkError(f"输入图宽高比超过 1:16–16:1 上限，官方会拒收：{path}（{w}x{h}）")
-    mime = EXT_MIME.get(path.suffix.lower(), "image/jpeg")
-    uri = "data:" + mime + ";base64," + base64.b64encode(blob).decode("ascii")
-    return uri, hashlib.md5(blob).hexdigest()
+        raise ArkError("参考图校正方向、清除元数据后超过 30MB，未上传。请使用独立工作副本。")
+    return blob
 
 
-def _data_uri(path):
-    return _load_input(path)[0]
+def _read_blob(path, limit=MAX_RESULT_BYTES):
+    if not path.is_file():
+        raise ArkError(f"找不到输入图或结果图：{path}")
+    if path.stat().st_size > limit:
+        raise ArkError(f"图片超过 {limit // 1048576}MB 上限：{path}")
+    with path.open("rb") as fh:
+        blob = fh.read(limit + 1)
+    if not blob or len(blob) > limit:
+        raise ArkError(f"图片为空或超过上限：{path}")
+    return blob
 
 
-# ---------------------------------------------------------------- 生成
+def _data_uri(ref):
+    blob = _read_blob(ref["path"], MAX_INPUT_BYTES)
+    if digest(blob) != ref["sha256"]:
+        raise ArkError("参考图在预检后发生变化，已阻止上传。")
+    if ref["normalized"]:
+        from pictures import opened
+        with opened(blob)[0] as im:
+            blob = _normalized_png(im)
+        if digest(blob) != ref["upload_sha256"]:
+            raise ArkError("待上传副本在预检后变化，已阻止上传。")
+    return "data:image/" + ref["upload_format"] + ";base64," + base64.b64encode(blob).decode("ascii")
 
-def _check_outputs_free(paths, overwrite):
-    taken = [p for p in paths if p.exists()]
-    if taken and not overwrite:
-        raise ArkError("输出文件已存在（加 --overwrite 才覆盖）：" + ", ".join(str(p) for p in taken[:3]))
+
+# ------------------------------- Files and plans
+
+def _at(base, raw):
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else base / path
 
 
-def _run_request(prompt, inputs, target_paths, opts, api_key):
-    """发出一次请求；校验响应图、原子落盘并返回记录 dict。"""
-    started = time.time()
-    images, input_md5s = [], []
-    for p in inputs:
-        uri, md5 = _load_input(p)
-        images.append(uri)
-        input_md5s.append(md5)
-    payload = {
-        "model": opts.model,
-        "prompt": prompt,
-        "size": opts.size,
-        "response_format": opts.response_format,
-        "output_format": opts.output_format,
-        "background": opts.background,
-        "stream": False,
-        "watermark": False,
-    }
-    payload["image"] = images[0] if len(images) == 1 else images
+def _name(path):
+    return unicodedata.normalize("NFC", str(path)).casefold()
 
-    doc = post_generate(payload, api_key, opts.timeout, opts.retries)
-    elapsed = round(time.time() - started, 2)
 
-    items = doc.get("data") or []
-    if not items:
-        raise ArkError("响应 data 为空：" + json.dumps(doc, ensure_ascii=False)[:300])
+def _target(path):
+    # Resolve parent aliases while retaining the final component for the symlink check.
+    if not path.name or path.name in (".", "..") or path.is_symlink():
+        raise ArkError(f"目标不能是目录或符号链接：{path}")
+    path = path.parent.resolve() / path.name
+    if path.exists():
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ArkError(f"目标必须是独立普通文件：{path}")
+    return path
 
-    written = []
-    for idx, item in enumerate(items):
-        blob = fetch_image_bytes(item, opts.timeout)
-        if image_kind(blob) is None:
-            raise ArkError(f"响应内容不是有效的 PNG/JPEG（前 16 字节 {blob[:16]!r}），未写入文件。")
-        if idx == 0:
-            dest = target_paths[0]
+
+def _snapshot(path):
+    if _target(path) != path:
+        raise ArkError("目标路径发生变化。")
+    if not path.exists():
+        return None
+    sha = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1048576), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def _atomic_write(dest, blob, expected):
+    if _snapshot(dest) != expected:
+        raise ArkError("目标文件在预检后发生变化，未覆盖。")
+    fd, tmp = tempfile.mkstemp(prefix=".ark-", dir=dest.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(blob)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if expected is None:
+            # Hard-link creation provides atomic no-clobber publication.
+            os.link(tmp, dest)
+        elif _snapshot(dest) == expected:
+            os.replace(tmp, dest)
         else:
-            stem = target_paths[0].stem
-            dest = target_paths[0].with_name(f"{stem}_{idx + 1}{target_paths[0].suffix}")
-        _atomic_write_bytes(dest, blob)
-        info = _png_info(blob)
-        row = {
-            "path": str(dest),
-            "bytes": len(blob),
-            "reported_size": item.get("size"),
-            "format": item.get("output_format") or opts.output_format,
-            "background": item.get("background") or opts.background,
-        }
-        if info:
-            row.update(info)
-        if opts.flatten_white:
-            flat = dest.with_name(dest.stem + "_white.png")
-            flatten_on_white(blob, str(flat))
-            row["flattened_white"] = str(flat)
-        written.append(row)
+            raise ArkError("写入期间目标已变化，保留现有文件。")
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
-    # 按响应 data[].size 的实际像素计费档位
-    actual_pixels = []
-    for item in items:
-        px = size_to_pixels(item.get("size"))
-        if px:
-            actual_pixels.append(px)
-    if not actual_pixels:
-        expected = size_to_pixels(opts.size)
-        actual_pixels = [expected] * len(items) if expected else []
-    billed = sum((tier_price(opts.model, px)[0] or 0.0) for px in actual_pixels) if actual_pixels else 0.0
-    spec = MODELS.get(opts.model)
-    if spec:
-        billed_inputs = max(0, len(inputs) - 1) if spec["first_input_free"] else len(inputs)
-        input_cost = round(billed_inputs * spec["input_image_cny"], 4)
-        output_cost = round(billed, 4)
-        cost = round(input_cost + output_cost, 4)
+
+def _read_meta(path):
+    if not path:
+        return None
+    if path.suffix.lower() not in (".jsonl", ".ndjson"):
+        raise ArkError("--meta 需使用专用 .jsonl 或 .ndjson 文件。")
+    if not path.exists():
+        return None
+    # Exported metadata is never an authority to read another local file or
+    # skip a charge. Legacy rows without an authenticated private receipt stay inert.
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        for line in stream:
+            sha.update(line)
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeError):
+                raise ArkError("--meta 含损坏或非回执行，未追加内容。") from None
+            if (not isinstance(row, dict) or type(row.get("ok")) is not bool
+                    or "row" not in row or "inputs" not in row or not line.endswith(b"\n")):
+                raise ArkError("--meta 已有内容不是完整的方舟回执，未追加内容。")
+    return sha.hexdigest()
+
+
+def _append_meta(stream, record):
+    if stream is not None:
+        stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def load_plan_rows(path, raw=None):
+    path = Path(path).expanduser()
+    if raw is None:
+        raw = path.read_bytes()
+    text = raw.decode("utf-8-sig").strip()
+    if path.suffix.lower() == ".csv":
+        reader = csv.DictReader(io.StringIO(text))
+        if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ArkError("计划文件 CSV 表头为空或重复。")
+        rows = list(reader)
+    elif text.startswith("["):
+        rows = json.loads(text)
     else:
-        input_cost = output_cost = cost = None
-
-    usage = doc.get("usage") or {}
-    record = {
-        "ok": True,
-        "model": opts.model,
-        "inputs": [str(Path(p)) for p in inputs],
-        "input_md5": input_md5s,
-        "prompt_sha1": _sha1_text(prompt),
-        "written": written,
-        "usage": usage,
-        "cost_estimate_cny": {
-            "inputs_cny": input_cost, "outputs_cny": output_cost, "total_cny": cost,
-            "note": "按官方基础价与响应 data[].size 像素档位估算，以火山方舟账单为准。",
-        } if spec else None,
-        "elapsed_s": elapsed,
-        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "prompt": prompt,
-        "request": {
-            "size": opts.size, "background": opts.background,
-            "output_format": opts.output_format, "response_format": opts.response_format,
-            "watermark": False, "endpoint": ENDPOINT,
-        },
-    }
-    return record
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if not isinstance(rows, list) or not rows:
+        raise ArkError("计划文件没有有效行。")
+    for no, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or None in row:
+            raise ArkError(f"计划第 {no} 行不是有效的参数对象。")
+    return rows
 
 
-def _build_plan_plans(args, plan_rows, plan_dir):
-    """把 --plan 的每一行转成执行计划（在花任何钱之前完成校验）。"""
-    plans = []
-    seen = {}
-    base_out_dir = Path(args.out_dir).expanduser() if args.out_dir else None
-    ext = _ext_for(args.output_format)
-    for no, row in enumerate(plan_rows, 1):
-        if _truthy(row.get("skip")):
-            plans.append({"row": no, "skip": "plan-skip", "inputs": [], "targets": [],
-                          "prompt": "", "prompt_source": None, "opts": None})
+@dataclass
+class Job:
+    row: int
+    refs: list
+    targets: list
+    opts: argparse.Namespace
+    prompt: str
+    prompt_source: str
+    estimate: dict
+    action: str
+    before: list = None
+    mode: str = "request"
+    cached: dict = None
+    duplicate: int = None
+
+    @property
+    def output(self):
+        return self.targets[0]
+
+    def request(self):
+        return {"model": self.opts.model, "size": self.opts.size, "background": self.opts.background,
+                "output_format": self.opts.output_format, "response_format": self.opts.response_format,
+                "watermark": False, "endpoint": ENDPOINT}
+
+    def preview(self):
+        return dict(self.request(), row=self.row, standard=self.opts.standard,
+                    view=self.opts.view, zones=self.opts.zones,
+                    prompt_source=self.prompt_source, inputs=[str(r["path"]) for r in self.refs],
+                    targets=list(map(str, self.targets)), prompt=self.prompt, mode=self.mode,
+                    estimate=self.estimate if self.mode == "request" else {"total_cny": 0.0})
+
+    def binding(self):
+        return dict(self.preview(), action=self.action, before=self.before, duplicate=self.duplicate,
+                    cached=self.cached["sha256"] if self.cached else None)
+
+
+def _reference(path, by_path, decoded):
+    path = path.resolve()
+    if path not in by_path:
+        blob = _read_blob(path, MAX_INPUT_BYTES)
+        sha = digest(blob)
+        if sha not in decoded:
+            info = _decode(blob, reference=True)
+            # Retain the v3.1 metadata fields for existing reporting tools only.
+            decoded[sha] = dict(info, sha256=sha, md5=hashlib.md5(blob, usedforsecurity=False).hexdigest())
+        from pictures import FORMATS
+        if FORMATS.get(path.suffix.lower()) != decoded[sha]["format"].upper():
+            raise ArkError("参考图扩展名与实际格式不符，不能提交。")
+        by_path[path] = dict(decoded[sha], path=path)
+    return by_path[path]
+
+
+def _make_job(no, row, args, base, protected, by_path, decoded):
+    values = row.get("input")
+    values = values if isinstance(values, list) else [values]
+    if not values or any(not isinstance(x, str) or not x.strip() for x in values):
+        raise ArkError(f"计划第 {no} 行缺少有效 input。")
+    opts = argparse.Namespace(**vars(args))
+    for name in ("model", "size", "background", "output_format", "response_format", "standard",
+                 "subject", "prompt", "prompt_file", "label", "keep", "remove", "fringe", "extra", "view", "zones"):
+        if row.get(name) not in (None, ""):
+            if not isinstance(row[name], str) or not row[name].strip():
+                raise ArkError(f"计划第 {no} 行字段 {name} 无效。")
+            setattr(opts, name, row[name].strip())
+    try:
+        opts.zones = regions.parse(opts.zones)
+    except ValueError as exc:
+        raise ArkError(str(exc)) from None
+    opts.model = norm_model(opts.model)
+    if opts.standard not in LABEL_LINES:
+        raise ArkError("standard 只能是 clean 或 preserve。")
+    opts.size = checked_size(opts.model, opts.size)
+    est = estimate_cost(opts.model, len(values), 1, opts.size)
+    if est["total_cny"] is None:
+        raise ArkError(est["note"])
+    if (opts.background not in BG_LINES or opts.output_format not in ("png", "jpeg")
+            or opts.response_format not in ("b64_json", "url")):
+        raise ArkError("背景、输出或返回格式无效。")
+    if opts.background == "transparent" and opts.output_format != "png":
+        raise ArkError("background=transparent 时必须 output_format=png。")
+    if opts.background == "auto" and opts.model != DEFAULT_MODEL:
+        raise ArkError("只有 5.5 支持自动背景。")
+    paths = [_at(base, x) for x in values]
+    refs = [_reference(p, by_path, decoded) for p in paths]
+    if opts.view == "flat-lay":
+        if len(refs) < 2 or refs[0]["sha256"] == refs[1]["sha256"] or refs[0]["upload_sha256"] == refs[1]["upload_sha256"]:
+            raise ArkError("展开需要独立的同款同色平铺参考图，不能复制原片或只给一张。")
+    if opts.background == "transparent" and opts.model == FLASH_MODEL:
+        if len(refs) != 1 or refs[0]["background"] != "transparent":
+            raise ArkError("Seedream 5.0 Flash 透明输出需要一张确含透明或半透明像素的参考图。")
+    prompt, source = _prompt(opts, base, protected)
+    ext = ".png" if opts.output_format == "png" else ".jpg"
+    if row.get("out"):
+        if not isinstance(row["out"], str):
+            raise ArkError("out 必须是文件路径。")
+        dest = _at(base, row["out"])
+    elif args.out_dir:
+        dest = Path(args.out_dir).expanduser() / (paths[0].stem + "_gen" + ext)
+    else:
+        raise ArkError("请指定 --out 或 --out-dir，计划也可逐行提供 out。")
+    if not dest.suffix:
+        dest = dest.with_name(dest.name + ext)
+    if dest.suffix.lower() not in ((".png",) if ext == ".png" else (".jpg", ".jpeg")):
+        raise ArkError("输出扩展名与 --output-format 不一致。")
+    targets = [_target(dest)]
+    if args.flatten_white:
+        targets.append(_target(dest.with_name(dest.stem + "_white.png")))
+    action = fingerprint([ENDPOINT, opts.model, opts.size, opts.background, opts.output_format, opts.standard,
+                          False, prompt, [(r["sha256"], r["upload_sha256"]) for r in refs]])
+    return Job(no, refs, targets, opts, prompt, source, est, action)
+
+
+def _validate_paths(jobs, meta, protected, readonly):
+    roots = {_name(p) for p in protected}
+    ledger = _name(private_dir())
+    targets = {}
+    for p in ([meta] if meta else []) + [dest for job in jobs for dest in job.targets]:
+        name = _name(p)
+        if name in roots or name == ledger or name.startswith(ledger + os.sep):
+            raise ArkError(f"禁止覆盖参考原件、计划、提示词、凭据或账本：{p}")
+        if name in targets:
+            raise ArkError(f"输出、附带白底或 --meta 路径重复：{p}")
+        targets[name] = p
+    for parent in {p.parent for p in targets.values()}:
+        for ancestor in (parent, *parent.parents):
+            if _name(ancestor) in targets:
+                raise ArkError("不能同时将同一路径用作文件与输出目录。")
+        existing = parent
+        while not existing.exists():
+            existing = existing.parent
+        if not existing.is_dir() or (not readonly and not os.access(existing, os.W_OK | os.X_OK)):
+            raise ArkError(f"目标上级路径不可写或不是目录：{parent}")
+    if meta and meta.exists() and not readonly and not os.access(meta, os.W_OK):
+        raise ArkError("--meta 文件不可追加。")
+
+
+def _cache(job, ledger, local=False, excluded=None):
+    # Only private successful receipts are candidates. Validate bytes, format,
+    # dimensions, background and (for skip-existing) every requested sidecar.
+    for receipt in ledger.candidates(job.action, str(job.output) if local else None):
+        try:
+            entry = receipt["written"][0]
+            src = Path(entry["path"])
+            if (not receipt["ok"] or receipt["input_sha256"] != [r["sha256"] for r in job.refs]
+                    or receipt["prompt_sha256"] != digest(job.prompt.encode())
+                    or not src.is_absolute() or _target(src) != src):
+                continue
+            if local and (src != job.output or receipt["request"] != job.request()):
+                continue
+            if not local and excluded and _name(src) in excluded and src != job.output:
+                continue
+            blob = _read_blob(src)
+            if digest(blob) != entry["sha256"]:
+                continue
+            info = _valid_output(blob, job)
+            if any(info[k] != entry[k] for k in ("width", "height", "format", "background")):
+                continue
+            if local and len(job.targets) > 1:
+                side = job.targets[1]
+                if entry["flattened_white"] != str(side):
+                    continue
+                side_blob = _read_blob(side)
+                if digest(side_blob) != entry["flattened_sha256"]:
+                    continue
+                flat = _decode(side_blob)
+                if (flat["format"] != "png" or flat["background"] != "opaque" or
+                        (flat["width"], flat["height"]) != (info["width"], info["height"])):
+                    continue
+            return entry
+        except (KeyError, TypeError, ValueError, IndexError, OSError, ArkError):
             continue
-        raw_in = row.get("input")
-        raw_inputs = raw_in if isinstance(raw_in, list) else [raw_in]
-        raw_inputs = [x for x in raw_inputs if str(x or "").strip()]
-        if not raw_inputs:
-            raise ArkError(f"计划第 {no} 行缺少 input。")
-        inputs = []
-        for raw in raw_inputs:
-            p = Path(str(raw)).expanduser()
-            if not p.is_absolute():
-                p = plan_dir / p
-            if not p.is_file():
-                raise ArkError(f"计划第 {no} 行找不到输入图：{p}")
-            inputs.append(p)
+    return None
 
-        prompt = str(row.get("prompt") or "").strip()
-        if not prompt:
-            pf = str(row.get("prompt_file") or "").strip()
-            if pf:
-                pp = Path(pf).expanduser()
-                if not pp.is_absolute():
-                    pp = plan_dir / pp
-                if not pp.is_file():
-                    raise ArkError(f"计划第 {no} 行找不到 prompt_file：{pp}")
-                prompt = pp.read_text("utf-8").strip()
-                if not prompt:
-                    raise ArkError(f"计划第 {no} 行 prompt_file 为空：{pp}")
-            else:
-                subject = str(row.get("subject") or "").strip()
-                if not subject:
-                    raise ArkError(f"计划第 {no} 行缺少 subject 或 prompt。")
-                fringe = row.get("fringe")
-                fringe = "fringe, edges" if fringe in (None, "") else str(fringe)
-                label = row.get("label")
-                label = None if label in (None, "") else str(label)
-                prompt = build_prompt(
-                    subject,
-                    remove=str(row.get("remove") or "").strip() or None,
-                    keep=str(row.get("keep") or "").strip() or None,
-                    label=label,
-                    fringe=fringe,
-                    extra=str(row.get("extra") or "").strip() or None,
-                )
 
-        model = norm_model(str(row.get("model") or "").strip() or args.model)
-        size = str(row.get("size") or "").strip() or args.size
-        if size_to_pixels(size) is None:
-            raise ArkError(f"计划第 {no} 行无法解析 size：{size}")
-        background = str(row.get("background") or "").strip() or args.background
-        if background not in ("opaque", "transparent", "auto"):
-            raise ArkError(f"计划第 {no} 行 background 只能是 opaque/transparent/auto：{background}")
-        if background == "transparent" and args.output_format != "png":
-            raise ArkError(f"计划第 {no} 行 background=transparent 时 output_format 必须为 png。")
+def _plan(args, ledger, readonly=False):
+    if args.skip_existing and args.overwrite:
+        raise ArkError("--skip-existing 与 --overwrite 不能同时使用。")
+    if bool(args.plan) == bool(args.input):
+        raise ArkError("--plan 与 --input 请且仅选择一个。")
+    if (args.plan and (args.bundle or args.out)) or (args.out and args.out_dir):
+        raise ArkError("计划不可使用 --bundle 或 --out，且 --out 和 --out-dir 只能选择一个。")
+    if not 1 <= args.concurrency <= 50 or not 0 <= args.retries <= 3:
+        raise ArkError("--concurrency 允许 1 到 50，--retries 允许 0 到 3。")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ArkError("--timeout 必须为有限正数。")
+    checked_size(norm_model(args.model), args.size)
+    protected = {p.resolve() for p in key_candidates()}
+    base = Path.cwd()
+    plan_digest = None
+    if args.plan:
+        path = Path(args.plan).expanduser()
+        if not path.is_file():
+            raise ArkError("找不到计划文件。")
+        base = path.absolute().parent
+        protected.add(path.resolve())
+        raw = path.read_bytes()
+        plan_digest = digest(raw)
+        rows = load_plan_rows(path, raw)
+    else:
+        if not args.bundle and len(args.input) > 1 and not args.out_dir:
+            raise ArkError("多输入分别生成必须给 --out-dir。")
+        groups = [args.input] if args.bundle else [[x] for x in args.input]
+        rows = [{"input": group, "out": args.out} for group in groups]
 
-        opts = argparse.Namespace(**vars(args))
-        opts.model, opts.size, opts.background = model, size, background
+    jobs, skipped, by_path, decoded = [], [], {}, {}
+    for no, row in enumerate(rows, 1):
+        skip = str(row.get("skip") or "").strip().lower()
+        if skip in {"1", "true", "yes", "y", "on", "是", "跳过", "skip"}:
+            if readonly:
+                raise ArkError("核验完整交付时不允许计划显式跳过行。")
+            raw_inputs = row.get("input") or []
+            for raw in (raw_inputs if isinstance(raw_inputs, list) else [raw_inputs]):
+                if isinstance(raw, str) and raw:
+                    protected.add(_at(base, raw).resolve())
+            skipped.append({"row": no, "reason": "plan-skip"})
+            continue
+        if skip not in {"", "0", "false", "no", "n", "off", "否"}:
+            raise ArkError(f"计划第 {no} 行 skip 取值不明。")
+        try:
+            jobs.append(_make_job(no, row, args, base, protected, by_path, decoded))
+        except ArkError as exc:
+            raise ArkError(f"第 {no} 项，{exc}") from exc
+    if not jobs:
+        raise ArkError("计划中没有可执行任务。")
+    meta = _target(Path(args.meta).expanduser()) if args.meta else None
+    protected.update(by_path)
+    _validate_paths(jobs, meta, protected, readonly)
+    meta_digest = _read_meta(meta)
 
-        raw_out = str(row.get("out") or "").strip()
-        if raw_out:
-            dest = Path(raw_out).expanduser()
-            if not dest.is_absolute():
-                dest = plan_dir / dest
-        elif base_out_dir:
-            dest = base_out_dir / (inputs[0].stem + "_gen" + ext)
+    pending = list(ledger.pending())
+    blocked = {row["action"]: row["id"] for row in pending}
+    occupied = {_name(row["output"]): row["id"] for row in pending}
+    billed = ledger.billed()
+    writes = set()
+    for job in jobs:
+        conflict = blocked.get(job.action) or next(
+            (occupied[_name(p)] for p in job.targets if _name(p) in occupied), None)
+        if conflict:
+            raise ArkError(f"第 {job.row} 项有待核提交 {conflict}，请先用 pending 查看并核实账单。")
+        job.before = [_snapshot(p) for p in job.targets]
+        if any(job.before):
+            if args.skip_existing:
+                if all(job.before):
+                    job.cached = _cache(job, ledger, local=True)
+                if not job.cached:
+                    raise ArkError(f"第 {job.row} 项已有文件缺失、失效或与原图及账本不符，不能 --skip-existing。")
+                job.mode = "skip"
+                skipped.append({"row": job.row, "reason": "verified-existing",
+                                "inputs": [str(r["path"]) for r in job.refs],
+                                "targets": list(map(str, job.targets))})
+                continue
+            if not args.overwrite:
+                raise ArkError("输出或附带白底已存在，请用 --skip-existing 核验，或明确 --overwrite。")
+        if readonly:
+            raise ArkError(f"第 {job.row} 项没有已完成且可验证的输出。")
+        writes.update(map(_name, job.targets))
+
+    previous, found = {}, {}
+    for job in jobs:
+        if job.mode == "skip":
+            continue
+        if not args.allow_repeat:
+            if job.action not in found:
+                found[job.action] = _cache(job, ledger, excluded=writes)
+            job.cached = found[job.action]
+            if job.cached:
+                job.mode = "reuse"
+                continue
+            if job.action in billed:
+                raise ArkError("此项已核实收费但无可复用结果。确需重做请用 --allow-repeat 重新预演并确认。")
+        if job.action in previous:
+            job.mode = "duplicate"
+            job.duplicate = previous[job.action]
         else:
-            raise ArkError(f"计划第 {no} 行没有 out，且命令行未给 --out-dir。")
-        if dest.suffix.lower() not in (".png", ".jpg", ".jpeg"):
-            dest = dest.with_name(dest.name + ext)
-        if dest in seen:
-            raise ArkError(f"计划第 {no} 行输出与第 {seen[dest]} 行重复：{dest}")
-        seen[dest] = no
-        plans.append({"row": no, "skip": None, "inputs": inputs, "targets": [dest],
-                      "prompt": prompt, "prompt_source": "plan", "opts": opts})
-    if not any(not p["skip"] for p in plans):
-        raise ArkError("计划文件所有行都被 skip，没有可执行任务。")
-    return plans
+            previous[job.action] = job.row
+    binding = fingerprint({"version": 2, "jobs": [j.binding() for j in jobs], "skip": skipped,
+                           "plan_sha256": plan_digest, "meta_sha256": meta_digest,
+                           "options": {k: v for k, v in vars(args).items() if k not in {
+                               "dry_run", "confirmed", "expect", "verbose", "max_cost_cny"}}})
+    return jobs, skipped, meta, meta_digest, binding
 
 
-def _copy_reuse(src, targets, opts):
-    """把 meta 中已生成的旧结果复制到新目标（0 费用、不联网）。"""
-    src = Path(src)
-    target = targets[0]
-    blob = src.read_bytes()
-    if src.resolve() != target.resolve():
-        _atomic_write_bytes(target, blob)
-    row = {"path": str(target), "reused": True, "from": str(src), "bytes": len(blob)}
-    if opts.flatten_white:
-        flat = target.with_name(target.stem + "_white.png")
-        flatten_on_white(blob, str(flat))
-        row["flattened_white"] = str(flat)
-    return row
+def verified_outputs(argv):
+    """Return ordered, fully verified results. Never issue a quote, post or write."""
+    try:
+        args = build_parser().parse_args(["generate", *argv])
+        if args.confirmed or args.expect is not None or args.overwrite or args.allow_repeat:
+            raise ArkError("只读核验不接受 --confirmed、--expect、--overwrite 或 --allow-repeat。")
+        args.dry_run = args.skip_existing = True
+        with open_ledger(readonly=True) as ledger:
+            jobs, _, _, _, _ = _plan(args, ledger, readonly=True)
+        return [{"inputs": [str(r["path"]) for r in j.refs], "output": str(j.output),
+                 "input_sha256": [r["sha256"] for r in j.refs], "standard": j.opts.standard,
+                 "view": j.opts.view, "zones": j.opts.zones,
+                 "model": j.opts.model, "prompt_sha256": digest(j.prompt.encode()),
+                 "size": j.opts.size, "background": j.opts.background,
+                 "estimated_cny": j.estimate["total_cny"],
+                 "sha256": j.cached["sha256"], "row": j.row} for j in jobs]
+    except (SystemExit, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        raise ArkError("无法只读核对参数、原件、成品或私有账本。") from exc
 
 
-def _reuse_entry(plan, src, note):
-    """生成一条“复用旧结果”的 meta 记录（不调用接口、费用 0）。"""
-    o = plan["opts"]
-    wrow = _copy_reuse(src, plan["targets"], o)
-    return {
-        "ok": True, "reused": True, "reuse_from": src, "row": plan["row"], "model": o.model,
-        "inputs": [str(p) for p in plan["inputs"]],
-        "input_md5": plan["input_md5"], "prompt_sha1": plan["prompt_sha1"],
-        "written": [wrow],
-        "cost_estimate_cny": {"inputs_cny": 0.0, "outputs_cny": 0.0, "total_cny": 0.0, "note": note},
-        "elapsed_s": 0.0,
-        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "prompt": plan["prompt"],
-        "request": {"size": o.size, "background": o.background,
-                    "output_format": o.output_format, "response_format": o.response_format,
-                    "watermark": False, "endpoint": ENDPOINT},
+def _quote(args, jobs, skipped, cap, code, total):
+    requests = [j for j in jobs if j.mode == "request"]
+    reused = [j for j in jobs if j.mode in ("reuse", "duplicate")]
+    within = cap is None or total <= cap
+    rates = Counter((j.opts.model, len(j.refs), j.estimate["total_cny"]) for j in requests)
+    doc = {
+        "ok": True, "dry_run": True, "model": "per-plan" if args.plan else args.model,
+        "prompt_source": jobs[0].prompt_source, "planned": len(jobs) + sum(s["reason"] == "plan-skip" for s in skipped),
+        "images_to_send": sum(len(j.refs) for j in requests),
+        "to_generate": len(requests), "skipped": len(skipped), "reused": len(reused),
+        "same_batch_duplicates": sum(j.mode == "duplicate" for j in jobs),
+        "price_breakdown": [{"model": model, "input_images_per_request": inputs,
+                             "unit_cny": unit, "requests": count, "subtotal_cny": round(unit * count, 2)}
+                            for (model, inputs, unit), count in rates.items()],
+        "normalized_references": sum(r["normalized"] for j in requests for r in j.refs),
+        "estimate": requests[0].estimate if len(requests) == 1 else {
+            "count": len(requests), "total_cny": float(total),
+            "note": "按去重后实际需要提交的请求估算，明细使用 --verbose 查看。"},
+        "max_cost_cny": float(cap) if cap is not None else None,
+        "within_budget": within, "sample": [j.preview() for j in requests[:PREVIEW_ROWS]],
+        "expect": code, "note": "未发出生成请求，未上传图片。预演码不能代替用户对本次报价的确认。",
     }
+    if code:
+        doc["expires_in_seconds"] = QUOTE_TTL
+    elif not within:
+        doc["budget_note"] = "预估费用超过上限，未生成可执行确认码。"
+    elif requests:
+        doc["key_note"] = "未配置 ARK_API_KEY，仅供估价。配置后请重新预演。"
+    if len(jobs) == 1:
+        doc["prompt"] = jobs[0].prompt
+    if args.verbose:
+        doc.update(requests=[j.preview() for j in requests], skipped_list=skipped,
+                   reused_list=[j.preview() for j in reused])
+    return doc
+
+
+# ------------------------------- Execution and receipts
+
+def _record(job):
+    return {
+        "id": secrets.token_hex(12), "row": job.row, "ok": False, "pending": False, "requests": 0,
+        "model": job.opts.model, "standard": job.opts.standard, "prompt_source": job.prompt_source,
+        "view": job.opts.view, "zones": job.opts.zones,
+        "inputs": [str(r["path"]) for r in job.refs],
+        "targets": list(map(str, job.targets)), "input_md5": [r["md5"] for r in job.refs],
+        "input_sha256": [r["sha256"] for r in job.refs],
+        "upload_sha256": [r["upload_sha256"] for r in job.refs],
+        "prompt": job.prompt, "prompt_sha256": digest(job.prompt.encode()),
+        "prompt_sha1": hashlib.sha1(job.prompt.encode(), usedforsecurity=False).hexdigest(),
+        "request": job.request(), "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "cost_estimate_cny": None,
+    }
+
+
+def _payload(job):
+    images = [_data_uri(ref) for ref in job.refs]
+    payload = job.request()
+    del payload["endpoint"]
+    payload.update(prompt=job.prompt, stream=False, image=images[0] if len(images) == 1 else images)
+    return payload
+
+
+def _response(job, doc, record):
+    if (not isinstance(doc, dict) or doc.get("error") or doc.get("model", job.opts.model) != job.opts.model
+            or not isinstance(doc.get("data"), list) or len(doc["data"]) != 1):
+        raise ArkError("模型或返回数量不符，未保存图片，请核对账单。")
+    usage = doc.get("usage") or {}
+    if (not isinstance(usage, dict) or usage.get("input_images", len(job.refs)) != len(job.refs)
+            or usage.get("generated_images", 1) != 1):
+        raise ArkError("使用量回执与请求不符，请核对账单。")
+    record["usage"] = {k: usage[k] for k in ("input_images", "generated_images", "output_tokens", "total_tokens")
+                       if type(usage.get(k)) is int}
+    item = doc["data"][0]
+    if not isinstance(item, dict) or item.get("error") or not item.get(job.opts.response_format):
+        raise ArkError("缺少对应格式的单张结果，请核对方舟回执。")
+    blob = fetch_image_bytes(item, job.opts.timeout)
+    info = _valid_output(blob, job, item)
+    actual = estimate_cost(job.opts.model, len(job.refs), 1, f'{info["width"]}x{info["height"]}')
+    if actual["total_cny"] != job.estimate["total_cny"]:
+        raise ArkError("结果计价与报价不符，请核对账单。")
+    info["reported_size"] = item.get("size")
+    record["cost_estimate_cny"] = actual
+    return blob, info
+
+
+def _save(job, record, blob, info):
+    info = dict(info, path=str(job.output))
+    if len(job.targets) > 1:
+        side = job.targets[1]
+        flat = _flatten(blob)
+        info.update(flattened_white=str(side), flattened_sha256=digest(flat))
+        _atomic_write(side, flat, job.before[1])
+    _atomic_write(job.output, blob, job.before[0])
+    record.update(ok=True, pending=False, written=[info])
+
+
+def _run_batch(args, jobs, key, ledger, meta_stream):
+    records = {}
+    stopped = threading.Event()
+    serial = threading.Lock()
+
+    def work(job):
+        started = time.monotonic()
+        rec = _record(job)
+
+        def retry():
+            ledger.retry(rec["id"])
+            rec.pop("provider_request_id", None)
+            rec["requests"] += 1
+
+        try:
+            if stopped.is_set():
+                raise ArkError("前项异常，本项未提交。")
+            if any(_snapshot(p) != old for p, old in zip(job.targets, job.before)):
+                raise ArkError("目标已变化，未执行此项。")
+            if job.mode == "request":
+                payload = _payload(job)
+                if stopped.is_set():
+                    raise ArkError("前项异常，本项未提交。")
+                ledger.begin(job.action, job.output, job.estimate["total_cny"], rec)
+                rec.update(requests=1, pending=True)
+                doc = post_generate(payload, key, args.timeout, args.retries, on_retry=retry, receipt=rec)
+                blob, info = _response(job, doc, rec)
+            else:
+                if any(digest(_read_blob(r["path"], MAX_INPUT_BYTES)) != r["sha256"] for r in job.refs):
+                    raise ArkError("参考图在预检后发生变化，未复用。")
+                source = job.cached
+                if job.duplicate:
+                    first = records[job.duplicate]
+                    if not first["ok"]:
+                        raise ArkError("同批首件未成功，未复用。")
+                    source = first["written"][0]
+                blob = _read_blob(Path(source["path"]))
+                if digest(blob) != source["sha256"]:
+                    raise ArkError("复用源在预检后变化，未复制。")
+                info = {k: source[k] for k in ("width", "height", "format", "mode", "has_alpha",
+                                               "background", "bytes", "sha256")}
+                rec.update(reused=True, reuse_from=source["path"],
+                           cost_estimate_cny={"inputs_cny": 0.0, "outputs_cny": 0.0, "total_cny": 0.0})
+            _save(job, rec, blob, info)
+        except Rejected as exc:
+            rec.update(pending=False, error=str(exc), cost_estimate_cny={"total_cny": 0.0})
+        except Exception as exc:
+            # Never pass through provider error bodies, exception reprs, signed
+            # download URLs, tokens or image data.
+            error = str(exc) if isinstance(exc, ArkError) else "请求或文件处理异常。"
+            rec.update(error=error, cost_estimate_cny=None if rec["pending"] else {"total_cny": 0.0})
+        rec["elapsed_s"] = round(time.monotonic() - started, 2)
+        if not rec["ok"]:
+            stopped.set()
+        with serial:
+            try:
+                if rec["requests"] or rec["ok"]:
+                    ledger.finish(job.action, job.output, rec)
+                _append_meta(meta_stream, rec)
+            except (OSError, sqlite3.Error):
+                stopped.set()
+                rec["receipt_error"] = "回执写入异常，请先核对私有账本和成品，不要盲目重试。"
+            records[job.row] = rec
+
+    for job in jobs:
+        if job.mode == "reuse":
+            work(job)
+    requests = [job for job in jobs if job.mode == "request"]
+    if args.concurrency > 1 and len(requests) > 1:
+        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+            list(pool.map(work, requests))
+    else:
+        for job in requests:
+            work(job)
+    for job in jobs:
+        if job.mode == "duplicate":
+            work(job)
+    return [records[i] for i in sorted(records)]
+
+
+def _open_meta(path, expected):
+    if _snapshot(path) != expected:
+        raise ArkError("--meta 已变化，未执行。")
+    flags = os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    if expected is None:
+        flags |= os.O_EXCL | os.O_CREAT
+    fd = os.open(path, flags, 0o600)
+    return os.fdopen(fd, "a", encoding="utf-8")
+
+
+def _execute(args, jobs, skipped, meta, meta_digest, ledger, key, key_source, cap, total):
+    started = time.monotonic()
+    for job in jobs:
+        if job.mode != "skip":
+            for p, before in zip(job.targets, job.before):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                if _snapshot(p) != before:
+                    raise ArkError("任务开始前文件发生变化，请重新预演。")
+    if meta and any(j.mode != "skip" for j in jobs):
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        with _open_meta(meta, meta_digest) as stream:
+            records = _run_batch(args, jobs, key, ledger, stream)
+    else:
+        records = _run_batch(args, jobs, key, ledger, None)
+    success = [r for r in records if r["ok"]]
+    errors = [r for r in records if not r["ok"] or r.get("receipt_error")]
+    reused = [r for r in success if r.get("reused")]
+    pending = [r for r in records if r["pending"]]
+    known = round(sum(r["cost_estimate_cny"]["total_cny"] for r in success), 2)
+    result = {
+        "ok": not errors, "model": "per-plan" if args.plan else args.model,
+        "planned": len(records) + len(skipped), "requests": sum(r["requests"] for r in records),
+        "images_sent": sum(r["requests"] * len(r["inputs"]) for r in records),
+        "succeeded": len(success) - len(reused), "failed": len(records) - len(success),
+        "pending": len(pending), "pending_ids": [r["id"] for r in pending],
+        "reused": len(reused), "skipped": len(skipped), "images_count": len(success),
+        "cost_estimate_cny": None if pending else known, "known_cost_estimate_cny": known,
+        "pre_estimate_cny": float(total), "max_cost_cny": float(cap) if cap is not None else None,
+        "elapsed_s": round(time.monotonic() - started, 2),
+        "key_source": "file" if key_source and key_source.startswith("file:") else key_source,
+        "prompt_source": jobs[0].prompt_source, "errors": errors[:MAX_ERROR_ROWS],
+        "errors_total": len(errors),
+        "next": ("存在待核请求，先用 pending 查记录并核对方舟账单，禁止盲目重发。" if pending else
+                 "对照原图核对商品、图案、文字与附件，再执行本地收尾和质量验收。"),
+    }
+    if args.verbose or result["planned"] <= 3:
+        result.update(images=[r["written"][0] for r in success], records=success,
+                      usage=[r.get("usage") for r in success if not r.get("reused")],
+                      skipped_list=skipped, reused_list=reused)
+    else:
+        result.update(skipped_sample=skipped[:PREVIEW_ROWS], reused_sample=reused[:PREVIEW_ROWS])
+    if meta and records:
+        result["meta_written"] = str(meta)
+    return result
 
 
 def cmd_generate(args):
-    # 参数级校验（不花钱）
-    if args.skip_existing and args.overwrite:
-        raise ArkError("--skip-existing 与 --overwrite 不能同时使用。")
-    if not args.plan and not args.input:
-        raise ArkError("必须给 --input <原图...> 或 --plan <计划文件>。")
-    if args.plan and args.input:
-        raise ArkError("--plan 与 --input 不能同时使用。")
-    if args.plan and args.bundle:
-        raise ArkError("--plan 不支持 --bundle；多参考图请把计划行的 input 写成数组。")
-    if args.concurrency < 1 or args.concurrency > 50:
-        raise ArkError("--concurrency 允许 1–50（默认 4，官方限流 50 IPM）。")
-    if args.size and size_to_pixels(args.size) is None:
-        raise ArkError(f"无法解析 --size：{args.size}（可用 1K / 1.5K / 2K / 1600x1600 这类 WxH）。")
-    if args.background == "transparent" and args.output_format != "png":
-        raise ArkError("background=transparent 时必须 output_format=png（否则官方直接报错）。")
-    model_arg = norm_model(args.model)
-
-    if args.plan:
-        plan_path = Path(args.plan).expanduser()
-        plans = _build_plan_plans(args, load_plan_rows(plan_path), plan_path.parent)
-    else:
-        prompt, prompt_source = resolve_prompt(args)
-        ext = _ext_for(args.output_format)
-        n_inputs = len(args.input)
-        if not args.bundle and n_inputs > 1 and not args.out_dir:
-            raise ArkError("多张 --input 批量生成时必须给 --out-dir。")
-        if args.bundle:
-            if n_inputs > 1 and not (args.out or args.out_dir):
-                raise ArkError("--bundle 模式必须给 --out 或 --out-dir。")
-            spec = MODELS.get(model_arg)
-            if spec and n_inputs > spec["max_ref_images"]:
-                raise ArkError(f"{spec['label']} 最多 {spec['max_ref_images']} 张参考图。")
-        opts = argparse.Namespace(**vars(args))
-        opts.model = model_arg
-        raw_plans = []
-        if args.bundle:
-            first = Path(args.input[0]).expanduser()
-            if args.out:
-                dest = Path(args.out).expanduser()
-            else:
-                dest = Path(args.out_dir).expanduser() / (first.stem + "_gen" + ext)
-            raw_plans.append({"inputs": [Path(p).expanduser() for p in args.input], "targets": [dest]})
-        else:
-            for raw in args.input:
-                src = Path(raw).expanduser()
-                if n_inputs == 1 and args.out:
-                    dest = Path(args.out).expanduser()
-                else:
-                    dest = Path(args.out_dir).expanduser() / (src.stem + "_gen" + ext)
-                if dest.suffix.lower() not in (".png", ".jpg", ".jpeg"):
-                    dest = dest.with_name(dest.name + ext)
-                raw_plans.append({"inputs": [src], "targets": [dest]})
-        seen = set()
-        plans = []
-        for i, item in enumerate(raw_plans, 1):
-            for src in item["inputs"]:
-                if not src.is_file():
-                    raise ArkError(f"找不到输入图：{src}")
-            tgt = item["targets"][0]
-            if tgt in seen:
-                raise ArkError(f"输出路径重复：{tgt}（批量时不同输入不能映射到同一输出）")
-            seen.add(tgt)
-            plans.append({"row": i, "skip": None, "inputs": item["inputs"], "targets": item["targets"],
-                          "prompt": prompt, "prompt_source": prompt_source, "opts": opts})
-
-    # 已存在输出：--skip-existing 跳过（断点续跑），否则未给 --overwrite 一律拒绝
-    skipped = []
-    active = []
-    for plan in plans:
-        if plan.get("skip"):
-            skipped.append({"row": plan["row"], "reason": "plan-skip", "inputs": [], "targets": []})
-            continue
-        taken = [t for t in plan["targets"] if t.exists()]
-        if taken:
-            if args.skip_existing:
-                skipped.append({
-                    "row": plan["row"], "reason": "exists",
-                    "inputs": [str(p) for p in plan["inputs"]],
-                    "targets": [str(t) for t in plan["targets"]],
-                })
-                continue
-            if not args.overwrite:
-                raise ArkError("输出文件已存在（加 --overwrite 才覆盖，或加 --skip-existing 跳过已完成的）："
-                               + ", ".join(str(t) for t in taken[:3]))
-        active.append(plan)
-
-    # 复用：--meta 里已有“同输入 MD5 + 同提示词 + 同模型/尺寸/背景”的成功记录 → 直接复制旧图，0 费用
-    # 同批内完全相同的（输入 MD5、提示词、模型/尺寸/背景）也只请求一次，其余等待复用首件结果
-    meta_path = Path(args.meta).expanduser() if args.meta else None
-    reuse_idx = meta_index(meta_path) if meta_path else {}
-    md5_cache = {}
-    to_request, reused, dup_plans, seen_keys = [], [], [], {}
-    for plan in active:
-        md5s = []
-        for src in plan["inputs"]:
-            k = str(src)
-            if k not in md5_cache:
-                md5_cache[k] = _file_md5(src)
-            md5s.append(md5_cache[k])
-        plan["input_md5"] = md5s
-        plan["prompt_sha1"] = _sha1_text(plan["prompt"])
-        o = plan["opts"]
-        rkey = (tuple(md5s), plan["prompt_sha1"], o.model, o.size, o.background)
-        if not args.allow_repeat and rkey in reuse_idx:
-            plan["reuse_from"] = reuse_idx[rkey]
-            reused.append(plan)
-        elif not args.allow_repeat and rkey in seen_keys:
-            plan["dup_of"] = seen_keys[rkey]
-            dup_plans.append(plan)
-        else:
-            seen_keys[rkey] = plan
-            to_request.append(plan)
-
-    # 预算估算与硬上限（发任何请求之前）
-    est_items = [estimate_cost(p["opts"].model, len(p["inputs"]), 1, p["opts"].size) for p in to_request]
-    known_totals = [e["total_cny"] for e in est_items if e.get("total_cny") is not None]
-    if not est_items:
-        est_total = 0.0
-    elif len(known_totals) == len(est_items):
-        est_total = round(sum(known_totals), 4)
-    else:
-        est_total = None
-    cap = float(args.max_cost_cny or 0.0)
-    over_budget = bool(cap > 0 and est_total is not None and est_total > cap + 1e-9)
-    budget_error = (
-        f"预估费用 {est_total:.2f} 元超过上限 {cap:.2f} 元（待生成 {len(to_request)} 张，"
-        f"跳过 {len(skipped)} 张，复用 {len(reused)} 张）。如用户已确认该预算，请显式传 "
-        f"--max-cost-cny {est_total:.2f}（或 --max-cost-cny 0 关闭上限）。"
-    ) if over_budget else None
-
-    def preview(plan):
-        return {
-            "row": plan["row"],
-            "inputs": [str(p) for p in plan["inputs"]],
-            "targets": [str(t) for t in plan["targets"]],
-            "model": plan["opts"].model, "size": plan["opts"].size,
-            "prompt": plan["prompt"],
-        }
-
-    if args.dry_run:
-        single = len(plans) == 1 and len(to_request) == 1
-        doc = {
-            "ok": True, "dry_run": True,
-            "model": model_arg if not args.plan else "per-plan",
-            "prompt_source": next((p.get("prompt_source") for p in plans if p.get("prompt_source")), None),
-            "planned": len(plans), "to_generate": len(to_request),
-            "skipped": len(skipped), "reused": len(reused) + len(dup_plans),
-            "same_batch_duplicates": len(dup_plans),
-            "estimate": est_items[0] if single else {
-                "count": len(to_request), "total_cny": est_total,
-                "note": "汇总估算；单张明细见 sample（--verbose 打印全部）。",
-            },
-            "max_cost_cny": cap if cap > 0 else None,
-            "within_budget": None if est_total is None else (not over_budget),
-            "sample": [preview(p) for p in to_request[:PREVIEW_ROWS]],
-            "note": "未发送任何请求、未扣费。",
-        }
-        if over_budget:
-            doc["budget_note"] = budget_error
-        if single:
-            doc["prompt"] = to_request[0]["prompt"]
-        if args.verbose:
-            doc["requests"] = [preview(p) for p in to_request]
-            doc["skipped_list"] = skipped
-            doc["reused_list"] = [{"inputs": [str(x) for x in p["inputs"]],
-                                   "targets": [str(t) for t in p["targets"]],
-                                   "from": p.get("reuse_from")} for p in reused]
-        return doc
-
-    if over_budget:
-        raise ArkError(budget_error)
-
-    api_key, key_source = None, None
-    if to_request:
-        api_key, key_source = resolve_key()
-        if not api_key:
-            raise ArkError(
-                "未配置火山方舟 API Key。请设置环境变量 ARK_API_KEY，或把 "
-                "{\"api_key\": \"...\"} 写入 ~/.workbuddy/credentials/ark.json（chmod 600）。"
-            )
-
-    started = time.time()
-
-    # 复用旧结果（0 费用）
-    reuse_records = []
-    for plan in reused:
-        try:
-            rec = _reuse_entry(plan, plan["reuse_from"],
-                               "复用 --meta 中同输入同提示词的既有结果，未调用接口。")
-        except (OSError, ArkError) as exc:
-            rec = {"ok": False, "row": plan["row"],
-                   "inputs": [str(p) for p in plan["inputs"]],
-                   "targets": [str(t) for t in plan["targets"]],
-                   "error": f"复用旧结果失败：{exc}"}
-        reuse_records.append(rec)
-
-    def work(plan):
-        try:
-            rec = _run_request(plan["prompt"], plan["inputs"], plan["targets"], plan["opts"], api_key)
-            rec["row"] = plan["row"]
-            return rec
-        except ArkError as exc:
-            return {"ok": False, "row": plan["row"], "inputs": [str(p) for p in plan["inputs"]],
-                    "targets": [str(t) for t in plan["targets"]], "error": str(exc)}
-
-    if args.concurrency > 1 and len(to_request) > 1:
-        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-            results = list(pool.map(work, to_request))
-    else:
-        results = [work(plan) for plan in to_request]
-    elapsed = round(time.time() - started, 2)
-
-    # 同批重复项：复用首次请求的结果（0 费用）；首件失败则本项一并记错
-    ok_by_row = {r.get("row"): r for r in results if r.get("ok")}
-    dup_records = []
-    for plan in dup_plans:
-        first = ok_by_row.get(plan["dup_of"]["row"])
-        if not first:
-            dup_records.append({
-                "ok": False, "row": plan["row"],
-                "inputs": [str(p) for p in plan["inputs"]],
-                "targets": [str(t) for t in plan["targets"]],
-                "error": f"与第 {plan['dup_of']['row']} 行输入和提示词完全相同，但该行生成失败，本项未生成。",
-            })
-            continue
-        try:
-            rec = _reuse_entry(
-                plan, first["written"][0]["path"],
-                f"同批第 {plan['dup_of']['row']} 行与本行输入 MD5、提示词、模型/尺寸完全相同，直接复用其结果（0 费用）。",
-            )
-        except (OSError, ArkError, IndexError, KeyError) as exc:
-            rec = {"ok": False, "row": plan["row"],
-                   "inputs": [str(p) for p in plan["inputs"]],
-                   "targets": [str(t) for t in plan["targets"]],
-                   "error": f"复用同批结果失败：{exc}"}
-        dup_records.append(rec)
-
-    ok_records = [r for r in results if r.get("ok")]
-    errors = [r for r in results if not r.get("ok")]
-    reused_all = reuse_records + dup_records
-    reused_ok = [r for r in reused_all if r.get("ok")]
-    errors_all = errors + [r for r in reused_all if not r.get("ok")]
-    total_rows = [r for r in ok_records if r.get("cost_estimate_cny")]
-    total_cost = (round(sum((r["cost_estimate_cny"]["total_cny"] or 0) for r in total_rows), 4)
-                  if total_rows else (0.0 if not ok_records else None))
-
-    detailed = args.verbose or len(plans) <= 3
-    all_ok = ok_records + reused_ok
-    summary = {
-        "ok": not errors_all,
-        "model": model_arg if not args.plan else "per-plan",
-        "planned": len(plans),
-        "requests": len(to_request),
-        "succeeded": len(ok_records),
-        "failed": len(errors_all),
-        "reused": len(reused_ok),
-        "skipped": len(skipped),
-        "images_count": sum(len(r.get("written", [])) for r in all_ok),
-        "cost_estimate_cny": total_cost,
-        "pre_estimate_cny": est_total,
-        "max_cost_cny": cap if cap > 0 else None,
-        "elapsed_s": elapsed,
-        "key_source": key_source,
-        "prompt_source": next((p.get("prompt_source") for p in plans if p.get("prompt_source")), None),
-        "errors": errors_all[:MAX_ERROR_ROWS],
-        "errors_total": len(errors_all),
-        "next": "生成结果必须再跑 scripts/finalize.py 做对齐/纯白归一/导出，并按 references/quality.md 做 6–8x 验收。",
-    }
-    if detailed:
-        summary["images"] = [w for r in all_ok for w in r.get("written", [])]
-        summary["usage"] = [r.get("usage") for r in ok_records]
-        summary["records"] = all_ok
-        summary["skipped_list"] = skipped
-        summary["reused_list"] = reused_ok
-    else:
-        summary["skipped_sample"] = skipped[:PREVIEW_ROWS]
-        summary["reused_sample"] = reused_ok[:PREVIEW_ROWS]
-    summary = {k: v for k, v in summary.items() if v is not None or k in ("errors",)}
-
-    if meta_path:
-        meta_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(meta_path, "a", encoding="utf-8") as fh:
-            for rec in results + reused_all:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        summary["meta_written"] = str(meta_path)
-
-    return summary
+    cap = _cap(args.max_cost_cny)
+    if args.dry_run and (args.expect is not None or args.confirmed):
+        raise ArkError("--dry-run 不接受执行确认参数。")
+    with open_ledger() as ledger:
+        jobs, skipped, meta, meta_digest, binding = _plan(args, ledger)
+        total = sum((Decimal(str(j.estimate["total_cny"])) for j in jobs if j.mode == "request"),
+                    Decimal("0"))
+        key, key_source = resolve_key() if total else (None, None)
+        if key and len(key) >= 8 and any(key in j.prompt for j in jobs):
+            raise ArkError("提示词包含方舟凭据，未显示、保存或提交。")
+        bound = fingerprint([binding, key, str(total)]) if key else None
+        cap_text = str(cap.normalize()) if cap is not None else None
+        if args.dry_run:
+            code = ledger.issue(bound, cap_text) if key and (cap is None or total <= cap) else None
+            return _quote(args, jobs, skipped, cap, code, total)
+        if cap is not None and total > cap:
+            raise ArkError(f"预估费用 {total:.2f} 元超过上限 --max-cost-cny {cap} 元。")
+        if total:
+            if not key:
+                raise ArkError("未配置火山方舟 ARK_API_KEY，无法提交。")
+            if not args.confirmed or not args.expect or cap is None:
+                raise ArkError("先 --dry-run 报价，用户确认后必须同时传 --confirmed --expect 和 --max-cost-cny。")
+            ledger.consume(args.expect, bound, cap_text)
+        elif args.expect is not None or args.confirmed:
+            raise ArkError("本批无需提交，不能使用旧确认码。请核对最新预演。")
+        return _execute(args, jobs, skipped, meta, meta_digest, ledger, key, key_source, cap, total)
 
 
-# ---------------------------------------------------------------- 其他子命令
 
 def cmd_estimate(args):
     out = estimate_cost(norm_model(args.model), args.inputs, args.images, args.size)
-    if out.get("known_model") and out.get("total_cny") is not None:
-        out["per_batch"] = {"requests": args.batches,
-                            "total_cny": round(out["total_cny"] * args.batches, 4)}
-    out["quote_rule"] = "先报“需生成张数 × 单价 = 折合人民币”给用户确认，再批量执行；未确认前不调用 generate。"
+    if out.get("total_cny") is None:
+        raise ArkError(out["note"])
+    if args.batches < 1:
+        raise ArkError("--batches 须为正整数。")
+    out["per_batch"] = {"requests": args.batches, "total_cny": round(out["total_cny"] * args.batches, 2)}
+    out["quote_rule"] = "用 generate --dry-run 核对实际去重报价，获得用户确认后再发出收费请求。"
     return out
 
 
@@ -1127,11 +1238,12 @@ def cmd_models(_args):
     return {
         "default_model": DEFAULT_MODEL, "default_size": DEFAULT_SIZE,
         "default_concurrency": DEFAULT_CONCURRENCY,
-        "default_max_cost_cny": DEFAULT_MAX_COST_CNY,
+        "default_max_cost_cny": None,
         "endpoint": ENDPOINT,
         "examples": {
             "seedream55_1600_edit": {"inputs_cny": 0.05, "outputs_cny": 0.13, "total_cny": 0.18},
             "seedream55_2k_edit": {"inputs_cny": 0.05, "outputs_cny": 0.23, "total_cny": 0.28},
+            "seedream50_flash_edit": {"inputs_cny": 0.0, "outputs_cny": 0.12, "total_cny": 0.12},
         },
         "models": out,
     }
@@ -1147,51 +1259,62 @@ def build_parser():
     g.add_argument("--plan", help="批量计划文件（JSONL / JSON 数组 / CSV）：每行一张唯一图的 input、subject/prompt、remove、keep、fringe、extra、out 等；与 --input 二选一")
     g.add_argument("--out", help="输出文件（批量多输入时用 --out-dir）")
     g.add_argument("--out-dir", dest="out_dir", help="输出目录（批量命名 <stem>_gen.png；--plan 行未写 out 时的默认目录）")
-    g.add_argument("--prompt", help="完整提示词（与 --prompt-file 二选一）")
+    g.add_argument("--prompt", help="自定义画面要求。仍附加所选成品规范，与 --prompt-file 二选一")
     g.add_argument("--prompt-file", dest="prompt_file", help="提示词文件路径")
     g.add_argument("--subject", help="商品名（英文更稳，如 'plaid wool scarf'）；用内置模板时必填")
-    g.add_argument("--remove", help="要移除的外物清单，用分号分隔（眼镜; 吊牌和绳子; 木地板）")
+    g.add_argument("--standard", choices=["clean", "preserve"], default="clean",
+                   help="clean 全品类零文字、零品牌标识、零挂牌。preserve 按要求保留原字原标。")
+    g.add_argument("--zones", help=regions.HELP)
+    g.add_argument("--view", choices=["original", "flat-lay"], default="original",
+                   help="默认保留原摆法。仅明确要求展开时使用 flat-lay，原图后必须附同款同色平铺参考图。")
+    g.add_argument("--remove", help="要移除的外物清单，如左下火焰章、右上促销框、束带、成叠吊牌和挂绳")
     g.add_argument("--keep", help="要锁定的商品特征（默认 same material, same pattern, same colours, same proportions）")
-    g.add_argument("--label", help="标签句；默认自动生成“缝制标留白、整图零文字”；none 去掉该句")
-    g.add_argument("--fringe", default="fringe, edges", help="边缘/流苏词（默认 'fringe, edges'）；none 去掉该句")
+    g.add_argument("--label", help="补充标签细节。none / auto 不追加，成品标准由 --standard 控制。")
+    g.add_argument("--fringe", help="仅在商品确有流苏等细节时显式指定")
     g.add_argument("--extra", help="追加一句话")
-    g.add_argument("--model", default=DEFAULT_MODEL, help=f"模型 ID（默认 {DEFAULT_MODEL}）")
+    g.add_argument("--model", type=norm_model, default=DEFAULT_MODEL,
+                   help="5.5（默认）、flash、5.0-flash 或对应的完整模型 ID")
     g.add_argument("--size", default=DEFAULT_SIZE, help=f"输出尺寸：1K/1.5K/2K 或 WxH（默认 {DEFAULT_SIZE}，2.56M 像素落 0.13 元档）")
     g.add_argument("--background", choices=["opaque", "transparent", "auto"], default="opaque")
     g.add_argument("--output-format", dest="output_format", choices=["png", "jpeg"], default="png")
     g.add_argument("--response-format", dest="response_format", choices=["b64_json", "url"], default="b64_json")
-    g.add_argument("--bundle", action="store_true", help="把全部 --input 作为同一次请求的多张参考图（融合/多角度）")
+    g.add_argument("--bundle", action="store_true", help="把全部 --input 作为同一次请求的多张参考图（融合或多角度）")
     g.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
                    help=f"批量并发请求数（默认 {DEFAULT_CONCURRENCY}；官方限流 50 IPM）")
     g.add_argument("--timeout", type=float, default=300.0, help="单次请求超时秒数（默认 300）")
-    g.add_argument("--retries", type=int, default=1, help="429/5xx/网络错误重试次数（默认 1）")
+    g.add_argument("--retries", type=int, default=0, help="仅明确 429 限流拒绝时重试，0–3 次，默认不重试")
     g.add_argument("--flatten-white", dest="flatten_white", action="store_true",
                    help="透明底输出时另存 <stem>_white.png（合成纯白底，需要 Pillow）")
     g.add_argument("--skip-existing", dest="skip_existing", action="store_true",
-                   help="输出已存在的条目跳过且不请求（批量断点续跑）；与 --overwrite 互斥")
-    g.add_argument("--max-cost-cny", dest="max_cost_cny", type=float, default=DEFAULT_MAX_COST_CNY,
-                   help=f"本次预估费用上限（默认 {DEFAULT_MAX_COST_CNY:g} 元；超限在发请求前报错，0=不限）")
-    g.add_argument("--allow-repeat", dest="allow_repeat", action="store_true",
-                   help="忽略 --meta 中同输入同提示词的既有结果，强制重新生成（默认会复用旧结果、0 费用）")
-    g.add_argument("--meta", help="把每次请求记录（提示词/用量/估算费用/输入 MD5）追加写入该 jsonl，并用于结果复用")
+                   help="核验输出、附图、原图和私有回执一致后跳过，与 --overwrite 互斥")
+    g.add_argument("--max-cost-cny", help="收费执行的明确人民币上限，必须为正数")
+    g.add_argument("--confirmed", action="store_true", help="用户已确认本次上传内容和报价")
+    g.add_argument("--expect", help="本次 --dry-run 生成的一次性确认码")
+    g.add_argument("--allow-repeat", action="store_true", help="忽略跨批复用，仍须报价授权，同批去重且待核项不可重发")
+    g.add_argument("--meta", help="逐项追加专用 JSONL 回执，不从外部清单直接信任旧结果")
     g.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的输出文件")
     g.add_argument("--verbose", action="store_true", help="打印全部请求与完整 records（大batch 默认只给摘要与抽样）")
     g.add_argument("--dry-run", action="store_true", help="只校验参数并打印请求规划与估价，不发请求、不扣费")
 
     e = sub.add_parser("estimate", allow_abbrev=False, help="下单前报价（不联网）")
-    e.add_argument("--model", default=DEFAULT_MODEL)
+    e.add_argument("--model", type=norm_model, default=DEFAULT_MODEL,
+                   help="5.5（默认）、flash、5.0-flash 或对应的完整模型 ID")
     e.add_argument("--size", default=DEFAULT_SIZE)
     e.add_argument("--inputs", type=int, default=1, help="每张输出的参考图张数（默认 1）")
     e.add_argument("--images", type=int, default=1, help="每次请求的输出图张数（普通生图=1）")
     e.add_argument("--batches", type=int, default=1, help="批量：生成多少张（默认 1）")
 
     sub.add_parser("models", allow_abbrev=False, help="列出内置模型、价表与推荐规格")
+    sub.add_parser("pending", allow_abbrev=False, help="列出结果或扣费待核实的提交，不联网")
+    reconcile = sub.add_parser("reconcile", allow_abbrev=False, help="仅在逐项核对方舟账单后记录结果，不提交")
+    reconcile.add_argument("--id", required=True)
+    reconcile.add_argument("--outcome", required=True, choices=["not-billed", "billed"])
+    reconcile.add_argument("--evidence", required=True, help="非敏感核对回执编号，仅留摘要")
     return parser
 
 
 def main(argv=None):
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     try:
@@ -1199,15 +1322,21 @@ def main(argv=None):
             result = cmd_generate(args)
         elif args.cmd == "estimate":
             result = cmd_estimate(args)
-        else:
+        elif args.cmd == "models":
             result = cmd_models(args)
+        else:
+            with open_ledger() as ledger:
+                if args.cmd == "pending":
+                    items = list(ledger.pending())
+                    result = {"ok": True, "pending": len(items), "items": items, "requests": 0}
+                else:
+                    result = ledger.reconcile(args.id, args.outcome, args.evidence)
     except ArkError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 2
+        result = {"ok": False, "error": str(exc)}
+    except (OSError, RuntimeError, ValueError, OverflowError, csv.Error, sqlite3.Error):
+        result = {"ok": False, "error": "文件、计划或账本异常，请核对格式、路径、权限和 pending 状态。"}
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    if args.cmd == "generate" and not result.get("ok"):
-        return 2
-    return 0
+    return 0 if result.get("ok", True) else 2
 
 
 if __name__ == "__main__":

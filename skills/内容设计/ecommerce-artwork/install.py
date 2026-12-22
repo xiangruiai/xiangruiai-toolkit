@@ -17,6 +17,7 @@ FILES = [
     "LICENSE",
     "README.md",
     "install.py",
+    "requirements.txt",
     "agents/openai.yaml",
     "references/commands.md",
     "references/quality.md",
@@ -25,15 +26,28 @@ FILES = [
     "scripts/finalize.py",
     "scripts/recognize.py",
     "scripts/arkgen.py",
+    "scripts/ark_ledger.py",
+    "scripts/credentials.py",
+    "scripts/delivery.py",
+    "scripts/pictures.py",
+    "scripts/regions.py",
+    "scripts/workflow.py",
     "scripts/classify.swift",
     "tests/test_skill.py",
     "tests/test_arkgen.py",
+    "tests/test_ark_safety.py",
+    "tests/test_finalize.py",
+    "tests/test_intake.py",
+    "tests/test_delivery.py",
+    "tests/test_workflow.py",
 ]
 
 
 def folder(args):
     if args.dest:
         return args.dest.expanduser().resolve()
+    if args.agent == "workbuddy":
+        return Path(os.environ.get("WORKBUDDY_HOME") or Path.home() / ".workbuddy") / "skills"
     if args.agent == "claude":
         return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "skills"
     if args.agent == "gemini":
@@ -64,6 +78,8 @@ def install(base, *, upgrade=False, backups=None):
         )
     replacing = False
     if dest.exists():
+        if not dest.is_dir():
+            raise ValueError("技能目标不是普通目录，请先核对。")
         if any(
             not (dest / i).is_file()
             or (dest / i).is_symlink()
@@ -102,8 +118,9 @@ def install(base, *, upgrade=False, backups=None):
 
 
 def command(dest, *args):
+    flags = ["-S"] if sys.flags.no_site else []
     p = subprocess.run(
-        [sys.executable, "-B", str(dest / "scripts" / "ecommerce.py"), *args], stdout=subprocess.PIPE
+        [sys.executable, "-B", *flags, str(dest / "scripts" / "ecommerce.py"), *args], stdout=subprocess.PIPE
     )
     if p.returncode not in (0, 1):
         sys.stdout.buffer.write(p.stdout)
@@ -119,9 +136,10 @@ class InstallParser(argparse.ArgumentParser):
 def main():
     parser = InstallParser(description=__doc__, allow_abbrev=False)
     where = parser.add_mutually_exclusive_group(required=True)
-    where.add_argument("--agent", choices=["codex", "claude", "gemini"])
+    where.add_argument("--agent", choices=["codex", "claude", "gemini", "workbuddy"])
     where.add_argument("--dest", type=Path, help="Exact parent directory for a local host's skills.")
     parser.add_argument("--upgrade", action="store_true", help="Back up an existing installed copy and replace it.")
+    parser.add_argument("--skip-key-check", action="store_true", help="仅检查代码和依赖，不读取本地凭据")
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -129,16 +147,23 @@ def main():
         raise SystemExit("需要 Python 3.9 或更高版本。")
     os.umask(0o077)
     try:
+        preflight = command(SOURCE, "setup", "--skip-key-check")
+        if not preflight.get("ready"):
+            print(json.dumps({**preflight, "new_install": False, "installed": False},
+                             ensure_ascii=False, indent=2))
+            return 1
         backups = []
         dest, created = install(folder(args), upgrade=args.upgrade, backups=backups)
-        result = command(dest, "setup")
+        result = command(dest, "setup", *(["--skip-key-check"] if args.skip_key_check else []))
         result.update(
-            location=str(dest),
+            location=str(dest), installed=result.get("ready", False),
             new_install=created and not backups,
             previous_version_backup=backups,
             discovery="请在新对话里确认宿主已发现电商美工。",
         )
         print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+        if not result["installed"]:
+            return 1
     except (OSError, ValueError) as exc:
         if isinstance(exc, ValueError) and type(exc) is ValueError:
             print(str(exc), file=sys.stderr)

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -32,55 +33,91 @@ def make_synthetic(tmp):
 
 
 class SkillManifest(unittest.TestCase):
-    def test_setup_reports_generation_only_and_no_legacy_routes(self):
-        p = run_cli(SCRIPTS / "ecommerce.py", "setup")
+    def test_setup_reports_three_routes_and_zero_network(self):
+        p = run_cli(SCRIPTS / "ecommerce.py", "setup", "--skip-key-check")
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
-        self.assertEqual(data["skill_version"], "3.1.0")
+        self.assertEqual(data["skill_version"], "4.0.0")
+        self.assertEqual(data["default_standard"], "clean")
+        self.assertEqual(set(data["routes"]), {"local", "cutout", "refine"})
+        self.assertTrue(data["quote_required_before_charge"])
         self.assertFalse(data["local_cutout"])
-        self.assertFalse(data["zuotang_api"])
-        self.assertEqual(data["new_credits"], "0")
+        self.assertEqual([m.lower() for m in data["ark_api"]["models"]], ["seedream 5.5", "seedream 5.0 flash"])
+        self.assertIsNone(data["key_configured"])
+        self.assertEqual(data["new_cost_cny"], "0.00")
         self.assertFalse(data["network"])
-        ark = data["ark_api"]
-        self.assertEqual(ark["default_model"], "doubao-seedream-5-5-261028")
-        self.assertEqual(ark["scripts"], "scripts/arkgen.py")
-        self.assertEqual(ark["default_unit_cny"], 0.18)
-        self.assertEqual(ark["default_max_cost_cny"], 50.0)
-        self.assertIn("configured", ark)
-        env_key = __import__("os").environ.get("ARK_API_KEY")
-        if env_key:
-            self.assertNotIn(env_key, p.stdout)
+        self.assertEqual(data["ark_api"]["default_model"], "doubao-seedream-5-5-261028")
+        self.assertEqual(data["ark_api"]["scripts"], "scripts/arkgen.py")
+        self.assertEqual(data["ark_api"]["default_unit_cny"], 0.18)
+        self.assertIsNone(data["ark_api"]["configured"])
 
-    def test_install_manifest_matches_files_and_no_legacy_scripts(self):
+    def test_install_manifest_lists_runtime_references_and_tests(self):
         import install
-        for item in install.FILES:
+        files = set(install.FILES)
+        self.assertEqual(len(files), len(install.FILES))
+        for item in files:
             self.assertTrue((ROOT / item).is_file(), item)
-        self.assertIn("scripts/arkgen.py", install.FILES)
-        legacy = [
-            "scripts/picwish_api.py", "scripts/credentials.py", "scripts/pricing.py",
-            "scripts/artwork.py", "scripts/scarf.py", "scripts/scarf_vision.swift",
-            "scripts/matte.cjs", "scripts/retouch.cjs", "scripts/edge_qc.py",
-            "scripts/edge_repair.py", "scripts/mask_check.py", "references/picwish.md",
-            "package.json",
-        ]
-        for item in legacy:
-            self.assertFalse((ROOT / item).exists(), item)
-        joined = "\n".join(
-            p.read_text("utf8", errors="ignore")
-            for p in ROOT.rglob("*")
-            if p.is_file() and p.suffix in {".py", ".md", ".yaml", ".swift"}
-            and "tests" not in p.parts
-        )
-        for needle in ("PICWISH_API_KEY", "picwish_api", "aoscdn", "techsz"):
-            self.assertNotIn(needle, joined)
+        public = {p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*")
+                  if p.is_file() and p.suffix in {".py", ".swift", ".yaml"}}
+        self.assertEqual(public, {p for p in files if p.endswith((".py", ".swift", ".yaml"))})
+        self.assertNotIn("package.json", files)
+        self.assertIn("LICENSE", files)
+        self.assertIn("scripts/workflow.py", files)
+        self.assertIn("scripts/arkgen.py", files)
+        self.assertTrue(all(Path(item).suffix not in {".json", ".csv", ".png", ".jpg", ".zip"}
+                            for item in files))
         import re
-        self.assertIsNone(re.search(r"ark-[0-9a-f]{8}-", joined))
+        for name in files:
+            content = (ROOT / name).read_text("utf8")
+            self.assertIsNone(re.search(r"ark-[0-9a-f]{8}-", content), name)
+
+    def test_workbuddy_install_upgrade_refusal_and_backup(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            env = {"WORKBUDDY_HOME": str(tmp / "test-home"), "ECOMMERCE_ARTWORK_HOME": str(tmp / "private")}
+            with patch.dict(os.environ, env):
+                args = [ROOT / "install.py", "--agent", "workbuddy", "--skip-key-check"]
+                res = run_cli(*args)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                dest = tmp / "test-home" / "skills" / "ecommerce-artwork"
+                self.assertEqual(Path(json.loads(res.stdout)["location"]), dest)
+                self.assertTrue(json.loads(res.stdout)["new_install"])
+                self.assertFalse(json.loads(run_cli(*args).stdout)["new_install"])
+                (dest / "README.md").write_text("modified", "utf8")
+                self.assertNotEqual(run_cli(*args).returncode, 0)
+                got = run_cli(*args, "--upgrade")
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                backup = Path(json.loads(got.stdout)["previous_version_backup"][0])
+                self.assertEqual((backup / "README.md").read_text("utf8"), "modified")
+                self.assertEqual((dest / "README.md").read_bytes(), (ROOT / "README.md").read_bytes())
+
+    def test_missing_dependencies_preserve_existing_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dest = base / "ecommerce-artwork"
+            dest.mkdir()
+            marker = dest / "README.md"
+            marker.write_text("original")
+            cmd = [sys.executable, "-B", "-S", str(ROOT / "install.py"), "--dest", str(base),
+                   "--upgrade", "--skip-key-check"]
+            p = subprocess.run(cmd, capture_output=True, timeout=60,
+                               env={**os.environ, "ECOMMERCE_ARTWORK_NO_FALLBACK": "1", "PYTHONPATH": ""})
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertFalse(json.loads(p.stdout)["installed"])
+            self.assertEqual(marker.read_text(), "original")
+            self.assertEqual(len(list(dest.iterdir())), 1)
 
     def test_install_accepts_symlink_to_current_source_only(self):
         import install
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
-            (base / "ecommerce-artwork").symlink_to(ROOT, target_is_directory=True)
+            try:
+                (base / "ecommerce-artwork").symlink_to(ROOT, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("This Windows account cannot create symlinks")
+                raise
             dest, created = install.install(base)
             self.assertEqual(dest, base / "ecommerce-artwork")
             self.assertFalse(created)
@@ -95,6 +132,36 @@ class SkillManifest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 install.install(skills)
 
+    def test_auth_and_fresh_install_reminder_use_only_private_configuration(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            env = {"HOME": td, "USERPROFILE": td, "ARK_API_KEY": "", "ECOMMERCE_ARK_KEY_FILE": "",
+                   "WORKBUDDY_HOME": str(home / ".workbuddy"), "ECOMMERCE_ARTWORK_HOME": str(home / "data")}
+            with patch.dict(os.environ, env):
+                receipt = run_cli(ROOT / "install.py", "--agent", "workbuddy")
+                self.assertEqual(receipt.returncode, 0, receipt.stderr)
+                status = json.loads(receipt.stdout)
+                self.assertFalse(status["key_configured"])
+                self.assertIn("隐藏输入框", status["next"])
+                cli = Path(status["location"]) / "scripts" / "ecommerce.py"
+                sentinel = "dummy-noncredential-for-stdin-test"
+                def submit():
+                    return subprocess.run([sys.executable, "-B", str(cli), "auth", "--stdin"],
+                                          input=sentinel, capture_output=True, text=True, timeout=45)
+                sent, again = submit(), submit()
+                info = run_cli(cli, "setup")
+                self.assertEqual((sent.returncode, again.returncode, info.returncode), (0, 2, 0))
+                self.assertTrue(json.loads(info.stdout)["key_configured"])
+                self.assertFalse(json.loads(sent.stdout)["verified_online"])
+                for response in (sent, again, info):
+                    self.assertNotIn(sentinel, response.stdout + response.stderr)
+                path = home / ".config" / "ecommerce-artwork" / "ark.json"
+                self.assertEqual(json.loads(path.read_bytes())["api_key"], sentinel)
+                if os.name != "nt":
+                    self.assertEqual(path.stat().st_mode & 0o077, 0)
+                self.assertFalse(list(cli.parents[1].rglob("ark.json")))
+
     def test_declared_commands_exist_in_skill_docs(self):
         text = (ROOT / "SKILL.md").read_text("utf8")
         self.assertIn("scripts/recognize.py", text)
@@ -105,11 +172,13 @@ class SkillManifest(unittest.TestCase):
         self.assertIn("--plan", text)
         self.assertIn("--max-cost-cny", text)
         self.assertIn("--input-dir", text)
-        self.assertNotIn("cutout --folder", text)
+        for word in ("cutout", "--standard preserve", "零文字", "挂牌", "全品类", "品牌标识", "人民币",
+                     "--expect", "audit", "detail", "--confirmed", "workbuddy"):
+            self.assertIn(word, text)
 
 
 class Recognition(unittest.TestCase):
-    def test_contact_sheets_are_local_and_zero_credit(self):
+    def test_contact_sheets_are_local_and_zero_cost(self):
         from PIL import Image
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -123,7 +192,7 @@ class Recognition(unittest.TestCase):
             data = json.loads(p.stdout)
             self.assertEqual(data["images"], 2)
             self.assertFalse(data["network"])
-            self.assertEqual(data["new_credits"], "0")
+            self.assertEqual(data["new_cost_cny"], "0.00")
             self.assertTrue(data["sheets"]["available"])
             sheet = Path(data["sheets"]["directory"]) / "sheet-001.jpg"
             self.assertTrue(sheet.is_file())
@@ -147,7 +216,7 @@ class Finalize(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             data = json.loads(p.stdout)
             self.assertEqual(data["status"], "ok")
-            self.assertEqual(data["new_credits"], "0")
+            self.assertEqual(data["new_cost_cny"], "0.00")
             self.assertFalse(data["network"])
             self.assertFalse(data["cutout_applied"])
             metrics = data["reference_metrics"]
@@ -226,7 +295,7 @@ class Finalize(unittest.TestCase):
             self.assertEqual(rep["total"], 2)
             self.assertEqual(len(rep["items"]), 2)
             self.assertFalse(data["network"])
-            self.assertEqual(data["new_credits"], "0")
+            self.assertEqual(data["new_cost_cny"], "0.00")
 
             again = run_cli(SCRIPTS / "finalize.py", "--input-dir", gen_dir, "--strip-suffix", "_gen",
                             "--out-dir", out, "--sizes", "512", "--jpg")
