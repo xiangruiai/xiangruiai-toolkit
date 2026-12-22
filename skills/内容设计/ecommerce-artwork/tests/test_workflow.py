@@ -86,6 +86,151 @@ class Workflow(unittest.TestCase):
         doc["data"][0].update(b64_json=base64.b64encode(blob).decode(), background=body["background"])
         return FakeHTTPResponse(json.dumps(doc).encode())
 
+    def test_quick_one_proof_matches_largest_png_then_only_delivers_verified_files(self):
+        raw = self.image("配件.png", background="tan")
+        args = ["quick", "--direct", "--input", raw, "--issue", "external", "--pair"]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post, \
+                patch.object(arkgen, "_quote", side_effect=AssertionError("not an inquiry")):
+            r = self.cli(*args, "--out", self.out)
+            self.assertEqual(post.call_count, 1)
+            sent = json.loads(post.call_args[0][0].data)
+            self.assertEqual(sent["model"], arkgen.FLASH_MODEL)
+            self.assertIn("exactly 2", sent["prompt"])
+            self.assertIn("hands", sent["prompt"])
+            self.assertEqual(r["status"], "ready_for_review")
+            self.assertFalse(r["delivery_ready"])
+            self.assertEqual(r["detail_required"], 0)
+            self.assertEqual(r["expected_count"], 2)
+            self.assertNotIn("files", r)
+            self.assertNotIn("price_breakdown", r)
+            self.assertNotIn("expect", r)
+            self.assertIn("数量", r["check"])
+            page = Path(r["comparison"])
+            largest = next((self.out / "white/1600").glob("*.png"))
+            with Image.open(page) as sheet, Image.open(largest) as final, Image.open(raw) as orig:
+                self.assertEqual(sheet.format, "PNG")
+                self.assertEqual(sheet.size, (orig.width + 12 + final.width, final.height))
+                self.assertEqual(sheet.crop((orig.width + 12, 0, *sheet.size)).tobytes(), final.tobytes())
+                y = (sheet.height - orig.height) // 2
+                self.assertEqual(sheet.crop((0, y, orig.width, y + orig.height)).tobytes(), orig.tobytes())
+            audit = self.cli("audit", "--out", self.out)
+            self.assertFalse(audit["delivery_ready"])
+            self.assertNotIn("files", audit)
+            verified = self.cli("audit", "--out", self.out, "--reviewed")
+            self.assertTrue(verified["delivery_ready"])
+            self.assertEqual(verified["files"], [str(largest), str(next((self.out / "white/1088").glob("*.png")))])
+            again = self.cli(*args, "--out", self.root / "reuse", "--max-cost-cny", ".01")
+            self.assertEqual((again["requests"], again["reused"]), (0, 1))
+            self.assertFalse(again["delivery_ready"])
+            post.assert_called_once()
+
+    def test_quick_rejects_unscoped_or_advanced_inputs_before_processing(self):
+        from contextlib import redirect_stderr
+        pic = self.image(background="tan")
+        with patch.object(arkgen.urllib.request, "urlopen") as post, redirect_stderr(io.StringIO()):
+            fixed = ["quick", "--input", pic, "--out", self.out]
+            for tail in ([], ["--direct", "--zones", "left,right"], ["--direct", "--compare"],
+                         ["--direct", "--model", "5.5"], ["--direct", "--confirmed"],
+                         ["--direct", "--issue", "fake"], ["--direct", "--marks"],
+                         ["--direct", "--input", pic], ["--direct", "--expect", "stale"],
+                         ["--direct", "--dry-run"]):
+                with self.assertRaises(SystemExit):
+                    self.cmd(*fixed, *tail)
+            for tail in (["--max-cost-cny", ".01"], ["--issue", "uncertain-mark"], ["--issue", "occluded"]):
+                self.cli(*fixed, "--direct", *tail, expected=2)
+            with patch.dict(os.environ, {"ARK_API_KEY": ""}):
+                self.assertEqual(self.cli(*fixed, "--direct", expected=2)["status"], "needs_key")
+            self.assertFalse(self.out.exists())
+            post.assert_not_called()
+
+    def test_quick_proof_changes_block_reviewed_pack(self):
+        pic = self.image(background="white")
+        with patch.object(arkgen.urllib.request, "urlopen") as post:
+            r = self.cli("quick", "--direct", "--input", pic, "--out", self.out)
+            self.assertEqual(r["requests"], 0)
+            self.assertFalse(r["network"])
+            page = Path(r["comparison"])
+            self.assertTrue(page.is_file())
+            page.write_bytes(pic.read_bytes())
+            pack = self.root / "bad.zip"
+            rejected = self.cli("audit", "--out", self.out, "--reviewed", "--pack", pack, expected=2)
+            self.assertFalse(rejected["complete"])
+            self.assertFalse(rejected["delivery_ready"])
+            self.assertFalse(pack.exists())
+            self.assertNotIn("files", rejected)
+            post.assert_not_called()
+
+    def test_quick_review_needs_only_pillow_and_checks_the_source_again(self):
+        src = self.image(background="white")
+        self.cli("quick", "--direct", "--input", src, "--out", self.out)
+        calls = []
+        load = ecommerce.importlib.import_module
+
+        def record(module, *args):
+            calls.append(module)
+            return load(module, *args)
+
+        with patch.object(ecommerce.importlib, "import_module", side_effect=record):
+            ok = self.cli("audit", "--out", self.out, "--reviewed")
+            self.assertEqual(len(ok["files"]), 2)
+            src.write_bytes(b"changed")
+            bad = self.cli("audit", "--out", self.out, "--reviewed", expected=2)
+            self.assertFalse(bad["complete"])
+            self.assertNotIn("files", bad)
+        self.assertIn("PIL.Image", calls)
+        self.assertFalse(set(calls).intersection({"scipy", "scipy.ndimage", "numpy"}))
+
+    def test_quick_timeout_never_reposts_and_quote_is_offline(self):
+        raw = self.image(background="tan")
+        params = ["--input", raw, "--out", self.out, "--pair", "--issue", "external", "--issue", "text"]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=TimeoutError) as post:
+            estimate = self.cli("quote", *params)
+            self.assertFalse(estimate["network"])
+            self.assertEqual(estimate["to_generate"], 1)
+            self.assertEqual(estimate["estimated_cost_cny"], .12)
+            post.assert_not_called()
+            failed = self.cli("quick", "--direct", *params, expected=2)
+            self.assertEqual(failed["pending"], 1)
+            self.assertFalse(failed["delivery_ready"])
+            self.assertNotIn("files", failed)
+            self.cli("quick", "--direct", "--input", raw, "--out", self.root / "second",
+                     "--pair", "--issue", "external", "--issue", "text", expected=2)
+            post.assert_called_once()
+
+    def test_quick_hard_fail_never_offers_delivery(self):
+        raw = self.image(background="tan")
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond), \
+                patch.object(workflow.delivery, "_write_item", return_value=("fail", ["subject_loss"], [], {})):
+            r = self.cli("quick", "--direct", "--input", raw, "--out", self.out, expected=2)
+        self.assertEqual(r["status"], "partial")
+        self.assertFalse(r["delivery_ready"])
+        self.assertNotIn("files", r)
+        self.assertNotIn("comparison", r)
+        self.assertFalse(self.cli("audit", "--out", self.out, "--reviewed", expected=2)["delivery_ready"])
+
+    def test_quick_pair_checks_components_after_background_normalization(self):
+        import numpy as np
+        fake = synthetic(background="white", count=2, width=1600)
+        rgb = np.array(fake)
+        rng = np.random.default_rng(420)
+        gray = rng.integers(250, 255, size=rgb.shape[:2], dtype=np.uint8)
+        rgb = np.where((rgb.min(axis=2) >= 250)[:, :, None], gray[:, :, None], rgb)
+
+        def reply(request, timeout=None):
+            data = successful_doc(model=arkgen.FLASH_MODEL)
+            data["data"][0].update(b64_json=base64.b64encode(pictures.image_bytes(Image.fromarray(rgb))).decode(),
+                                   background="opaque")
+            return FakeHTTPResponse(json.dumps(data).encode())
+
+        raw = self.image(background="tan", count=2)
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=reply):
+            r = self.cli("quick", "--direct", "--input", raw, "--pair", "--out", self.out)
+        self.assertFalse(r["delivery_ready"])
+        self.assertEqual(r["expected_count"], 2)
+        manifest = json.loads((self.out / "manifest.json").read_bytes())
+        self.assertFalse(any(x.startswith("check_quantity:") for x in manifest["items"][0]["reasons"]))
+        self.assertNotIn("detail --", r["next"])
+
     def test_direct_detects_file_and_plan_changes_before_post(self):
         original = self.image("a.png", background="tan")
         changed = self.image("b.png", background="gray")

@@ -13,10 +13,22 @@ import credentials
 import regions
 import recognize
 
-VERSION = "4.2.0"
+VERSION = "4.3.0"
 NAME = "ecommerce-artwork"
 BEAUTIFY_ALIASES = ("beautify", "美化", "美美化", "抠图")
 LIBS = {"PIL": "Pillow>=10", "numpy": "numpy>=1.24", "scipy": "scipy>=1.10"}
+
+
+ISSUES = ("brand", "uncertain-mark", "text", "tag", "external", "edge", "occluded", "overlay", "packaging")
+
+
+class Once(argparse.Action):
+    """Never silently replace a selected file, destination or budget on the short route."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error("duplicate " + option_string)
+        setattr(namespace, self.dest, values)
 
 
 class SafeParser(argparse.ArgumentParser):
@@ -24,9 +36,13 @@ class SafeParser(argparse.ArgumentParser):
         self.exit(2, "参数无效。请看 --help，密钥请用本机隐藏输入。\n")
 
 
-def dependencies():
+def dependencies(*, review=False):
     missing, versions = [], {}
     for module, spec in LIBS.items():
+        # Audit and zoom only decode and check existing files with Pillow.
+        # Never import the rendering stack again to read a finished PNG.
+        if review and module != "PIL":
+            continue
         try:
             package = importlib.import_module(module)
             if module == "PIL":
@@ -54,7 +70,8 @@ def use_installed_runtime():
         return
     candidate = Path.home() / ".workbuddy/binaries/python/envs/default/bin/python3"
     if (not candidate.is_file() or not os.access(candidate, os.X_OK)
-            or str(candidate) == sys.executable or dependencies()["ready"]):
+            or str(candidate) == sys.executable
+            or dependencies(review=sys.argv[1:2] in (["audit"], ["detail"]))["ready"]):
         return
     env = dict(os.environ, ECOMMERCE_ARTWORK_NO_FALLBACK="1")
     env.pop("PYTHONPATH", None)
@@ -82,7 +99,8 @@ def setup(skip=False):
                     "models": [arkgen.MODELS[m]["label"] for m in arkgen.MODELS],
                     "scripts": "scripts/arkgen.py", "billed": True},
         "quote_required_before_charge": False, "quote_policy": "on_request",
-        "direct_processing": "处理指令用 --direct。需要时向火山方舟发送指定图片并计费，安装和询价不上传。",
+        "single_image_command": "quick --direct",
+        "direct_processing": "普通单图用 quick --direct。需要时向火山方舟发送指定图片并计费，安装和询价不上传。",
         "network": False, "images_sent": 0, "new_cost_cny": "0.00",
         "key_prompt": "skipped" if skip else "not_requested", "next": next_step,
     }
@@ -167,6 +185,26 @@ def parser():
     action("inspect", "本地检查清单及联系表，见 inspect --help")
     action("refine", "方舟生成式精修，见 refine --help")
     action("ark", "方舟模型、估价和待核账单，见 ark --help")
+    # Limit the routine attachment route to one explicit input. Multi-image,
+    # marked-area, quote and reference workflows keep their separate safeguards.
+    cmd = action("quick", "普通单图直接处理。仅在明确要求美化时使用，上传生成会计费。")
+    cmd.add_argument("--direct", action="store_true", required=True)
+    cmd.add_argument("--input", action=Once, nargs=1, required=True, metavar="FILE")
+    cmd.add_argument("--out", action=Once, type=Path, required=True)
+    cmd.add_argument("--issue", action="append", choices=ISSUES, default=[])
+    cmd.add_argument("--max-cost-cny", action=Once)
+    quantity = cmd.add_mutually_exclusive_group()
+    quantity.add_argument("--pair", action="store_const", dest="count", const=2)
+    quantity.add_argument("--count", action=Once, type=int)
+    cmd.add_argument("--keep", default="")
+    cmd.add_argument("--remove")
+    cmd.add_argument("--fringe")
+    cmd.set_defaults(desktop=None, folder=None, desktop_folder=None, inventory=None, recursive=False,
+                     view="original", standard="clean", size=arkgen.DEFAULT_SIZE, model=arkgen.DEFAULT_MODEL,
+                     subject=None, zones=None, reference=None, compare=False, occluded=False, extra=None, label=None,
+                     transparent=False, white_only=True, jpg=False, originals=False, sizes="1088,1600",
+                     workers=arkgen.DEFAULT_CONCURRENCY, expect=None, confirmed=False)
+
     for name, hint in [("quote", "核算本次清单，不上传"), ("cutout", "方舟单图与批量做白底，明确处理用 --direct，优先本地复用"),
                        ("local", "只做本地白底、透明底稿整理和验收"),
                        ("finish", "以 -- 分隔交付参数和已完成的精修参数，按原图逐项核对")]:
@@ -181,10 +219,8 @@ def parser():
             cmd.add_argument("--inventory", type=Path, help="用 inspect 生成的清单核对全部原片")
             cmd.add_argument("--occluded", action="store_true", help="外物挡住主体，需先核实原片")
             cmd.add_argument("--zones", help=regions.HELP)
-            cmd.add_argument("--issue", action="append",
-                             choices=["brand", "uncertain-mark", "text", "tag", "external", "edge", "occluded",
-                                      "overlay", "packaging"],
-                             default=[], help="看图发现的问题，可重复。不会自动发起第二个收费请求")
+            cmd.add_argument("--issue", action="append", choices=ISSUES, default=[],
+                             help="看图发现的问题，可重复。不会自动发起第二个收费请求")
             cmd.add_argument("--standard", choices=["clean", "preserve"], default="clean",
                              help="默认成品零文字、零品牌标识、零挂牌，明确只去背景保留原样时用 preserve")
         if name == "local":
@@ -267,7 +303,7 @@ def run(args, parameters=()):
         return setup(args.skip_key_check)
     if args.action == "auth":
         return ark_auth(args)
-    if not dependencies()["ready"]:
+    if not dependencies(review=args.action in ("audit", "detail"))["ready"]:
         return {**setup(skip=True), "status": "dependencies_missing"}
     import workflow
     import delivery

@@ -289,7 +289,7 @@ def _plan(args, rows, target, work, opts):
            "view": args.view, "zones": args.zones,
            "background": "transparent" if args.transparent else "opaque"}
     for attr in ("remove", "keep", "fringe", "extra", "label"):
-        if getattr(args, attr):
+        if getattr(args, attr, None):
             job[attr] = getattr(args, attr)
     if "external" in args.issue and not args.remove:
         job["remove"] = "unrelated people, hands, feet, props and surroundings outside the product"
@@ -352,6 +352,20 @@ def process(args, work):
     generation = result.pop("_generation_s", 0.0)
     result["timing_s"] = {"total": round(end - start, 3), "generation": generation,
                           "export": round(end - export_start, 3)}
+    if args.action == "quick" and result.get("status") == "ready_for_review":
+        # Only one file to open. Keep all evidence on disk. Never self-certify.
+        summary = result["results"]
+        if summary["detail_required"] or not summary.get("single_check"):
+            return result
+        return {"status": result["status"], "delivery_ready": False, "manual_review_required": True,
+                "out": result["out"], "comparison": summary["comparison"],
+                "check": summary["single_check"], "detail_required": 0,
+                "expected_count": args.count, "network": result["network"], "images_sent": result["images_sent"],
+                "requests": result.get("requests", 0), "generated": result.get("generated", 0),
+                "reused": result.get("reused", 0) + result.get("skipped", 0), "local": result["local"],
+                "new_cost_cny": result["new_cost_cny"], "timing_s": result["timing_s"],
+                "next": "只打开 comparison。左原片，右为最大白底原尺寸。看清并核对通过后执行一次 audit --out 同一目录 --reviewed，"
+                        "用返回的 files 交付。未看图、疑点未排除或缺件时不可确认。"}
     return result
 
 
@@ -371,9 +385,14 @@ def _process(args, work):
     rows, target = _stage(args, work)
     if rows is None:
         return target
+    if args.action == "quick" and (not direct or len(rows) != 1 or rows[0]["zones"]):
+        raise ValueError("quick 仅支持明确要求直接处理的单张原片。")
     opts = _output_options(args, rows)
     _space(target, rows, opts)
     required = [row for row in rows if row["kind"] == "refine"]
+    if args.action == "quick":
+        rows[0]["full_review"] = True
+        rows[0]["quick"] = True
     summary = dict(requested=len(rows), unique_images=len({r["sha256"] for r in rows}),
                    local=len(rows) - len(required), by_kind=dict(Counter(r["kind"] for r in rows)),
                    standard=args.standard, expected_count=args.count, sizes=opts["sizes"],
