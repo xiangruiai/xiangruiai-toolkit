@@ -1,4 +1,4 @@
 interface:
   display_name: "电商美工"
-  short_description: "全品类商品抠图、去品牌和吊牌，按原款保真出白底图，批量核验，收费先报价"
-  default_prompt: "用 $ecommerce-artwork 处理这些商品图。先看图、去重，保留主体和真实配件，清理品牌标识、文字、整叠吊牌、促销角标、包装与背景。保持原摆法，明确要求展开才用同款参考图做平铺。优先复用，在线只用 Seedream 5.5 或 5.0 Flash。先报人民币费用，等我确认。逐图复核后交付。"
+  short_description: "附商品图说美化，默认 Flash 做白底、去品牌和吊牌，按次先报人民币"
+  default_prompt: "用 $ecommerce-artwork 美化这些商品图，保留原摆法和真实配件，去掉文字、品牌、吊牌、促销角标和背景，默认用 Seedream 5.0 Flash，收费前先报人民币并等我确认。"

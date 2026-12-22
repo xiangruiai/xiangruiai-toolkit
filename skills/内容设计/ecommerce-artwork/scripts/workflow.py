@@ -278,7 +278,7 @@ def _stage(args, work):
 
 def _plan(args, rows, target, work, opts):
     """Bind each order to the full roster including local rows, account and intended output."""
-    models = [arkgen.DEFAULT_MODEL, arkgen.FLASH_MODEL] if args.compare else [arkgen.norm_model(args.model)]
+    models = arkgen.COMPARISON_MODELS if args.compare else [arkgen.norm_model(args.model)]
     if any(m not in arkgen.MODELS for m in models):
         raise ValueError("仅支持 Seedream 5.5 和 Seedream 5.0 Flash。")
     subject = args.subject or "exact product(s) shown in the source photo, with all their real accessories"
@@ -429,13 +429,13 @@ def _verified_row(line, transparent=False):
 
 
 def _pair(verified):
-    if len(verified) != 2 or {x["model"] for x in verified} != {arkgen.DEFAULT_MODEL, arkgen.FLASH_MODEL}:
+    if len(verified) != 2 or {x["model"] for x in verified} != set(arkgen.COMPARISON_MODELS):
         raise ValueError("对比需要同一张原片在 5.5 和 5.0 Flash 各一张的回执。")
     a, b = verified
     for field in ("inputs", "input_sha256", "standard", "prompt_sha256", "size", "background", "view", "zones"):
         if a[field] != b[field]:
             raise ValueError("原图、参考、提示词、规格或背景不一致，不能当作同条件对比。")
-    return sorted(verified, key=lambda x: x["model"] != arkgen.DEFAULT_MODEL)
+    return sorted(verified, key=lambda x: arkgen.COMPARISON_MODELS.index(x["model"]))
 
 
 def _preview(folder, files):
@@ -471,9 +471,9 @@ def _compare(args, target, work, opts, verified, summary):
     lines = _pair(verified)
     cards = [("Original", lines[0]["inputs"][0])]
     options = []
-    for i, line in enumerate(lines):
-        label = "Seedream 5.5" if not i else "Seedream 5.0 Flash"
-        sub = target / ("5.5" if not i else "flash")
+    for line in lines:
+        label = arkgen.MODELS[line["model"]]["label"]
+        sub = target / ("flash" if line["model"] == arkgen.FLASH_MODEL else "5.5")
         row = _verified_row(line, args.transparent)
         delivery.start(sub)
         result = _finish([row], sub, work, dict(opts, source_scope=None),

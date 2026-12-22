@@ -139,7 +139,9 @@ def main():
     where.add_argument("--agent", choices=["codex", "claude", "gemini", "workbuddy"])
     where.add_argument("--dest", type=Path, help="Exact parent directory for a local host's skills.")
     parser.add_argument("--upgrade", action="store_true", help="Back up an existing installed copy and replace it.")
-    parser.add_argument("--skip-key-check", action="store_true", help="仅检查代码和依赖，不读取本地凭据")
+    prompts = parser.add_mutually_exclusive_group()
+    prompts.add_argument("--skip-key-check", action="store_true", help="仅检查代码和依赖，不读取凭据或弹窗")
+    prompts.add_argument("--no-prompt", action="store_true", help="仅检查本机配置并提醒，不弹出密钥输入框")
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -154,7 +156,12 @@ def main():
             return 1
         backups = []
         dest, created = install(folder(args), upgrade=args.upgrade, backups=backups)
-        result = command(dest, "setup", *(["--skip-key-check"] if args.skip_key_check else []))
+        options = []
+        if args.skip_key_check:
+            options.append("--skip-key-check")
+        elif not args.no_prompt:
+            options.append("--prompt-key")
+        result = command(dest, "setup", *options)
         result.update(
             location=str(dest), installed=result.get("ready", False),
             new_install=created and not backups,

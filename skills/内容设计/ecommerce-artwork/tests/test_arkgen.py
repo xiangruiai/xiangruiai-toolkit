@@ -49,7 +49,7 @@ def http_error(code, payload):
     )
 
 
-def successful_doc(w=1600, h=1600, model="doubao-seedream-5-5-261028"):
+def successful_doc(w=1600, h=1600, model="doubao-seedream-5-0-flash-260915"):
     blob = image_bytes(w, h)
     return {
         "model": model,
@@ -95,10 +95,10 @@ class Pricing(unittest.TestCase):
         self.assertEqual(price2, 0.23)
 
     def test_only_two_models_accept_canonical_ids_and_supported_aliases(self):
-        self.assertEqual(list(arkgen.MODELS), [arkgen.DEFAULT_MODEL, arkgen.FLASH_MODEL])
-        for model in ("5.5", "Seedream 5.5", arkgen.DEFAULT_MODEL):
+        self.assertEqual(list(arkgen.MODELS), [arkgen.FLASH_MODEL, arkgen.SEEDREAM_55])
+        for model in ("5.5", "Seedream 5.5", arkgen.SEEDREAM_55):
             estimate = arkgen.estimate_cost(model, 2, 1, "1600x1600")
-            self.assertEqual(estimate["model"], arkgen.DEFAULT_MODEL)
+            self.assertEqual(estimate["model"], arkgen.SEEDREAM_55)
             self.assertEqual(estimate["total_cny"], 0.23)
         for model in ("flash", "Flash", "5.0-flash", "5.0 Flash", "Seedream 5.0 Flash", arkgen.FLASH_MODEL):
             estimate = arkgen.estimate_cost(model, 2, 1, "1600x1600")
@@ -255,7 +255,7 @@ class GenerateCLI(OfflineCLI):
         self.assertEqual(code, 0)
         doc = json.loads(out)
         self.assertTrue(doc["dry_run"])
-        self.assertEqual(doc["estimate"]["total_cny"], 0.18)
+        self.assertEqual(doc["estimate"]["total_cny"], 0.12)
         self.assertFalse((self.tmp / "out.png").exists())
 
     def test_real_generate_writes_file_meta_and_hides_key(self):
@@ -277,7 +277,7 @@ class GenerateCLI(OfflineCLI):
         self.assertTrue(meta.is_file())
         self.assertNotIn("super-secret-test-key", meta.read_text("utf8"))
         row = json.loads(meta.read_text("utf8").strip())
-        self.assertEqual(row["cost_estimate_cny"]["total_cny"], 0.18)
+        self.assertEqual(row["cost_estimate_cny"]["total_cny"], 0.12)
         self.assertEqual(row["request"]["watermark"], False)
 
     def test_existing_output_refused_before_any_request(self):
@@ -348,13 +348,13 @@ class GenerateCLI(OfflineCLI):
         code, stdout = self._run(["estimate", "--size", "1600x1600", "--batches", "100"])
         self.assertEqual(code, 0)
         doc = json.loads(stdout)
-        self.assertEqual(doc["per_batch"]["total_cny"], 18.0)
+        self.assertEqual(doc["per_batch"]["total_cny"], 12.0)
 
     def test_models_cli_lists_recommended_default(self):
         code, stdout = self._run(["models"])
         self.assertEqual(code, 0)
         doc = json.loads(stdout)
-        self.assertEqual(doc["default_model"], "doubao-seedream-5-5-261028")
+        self.assertEqual(doc["default_model"], "doubao-seedream-5-0-flash-260915")
 
 
 class FlattenAndIslands(unittest.TestCase):
@@ -437,7 +437,7 @@ class PlanAndGuards(OfflineCLI):
         self.assertEqual(len(rows_out), 2)
         self.assertTrue(all(len(r["input_md5"]) == 1 for r in rows_out))
         self.assertTrue(all(len(r["prompt_sha1"]) == 40 for r in rows_out))
-        self.assertEqual(rows_out[0]["cost_estimate_cny"]["total_cny"], 0.18)
+        self.assertEqual(rows_out[0]["cost_estimate_cny"]["total_cny"], 0.12)
 
     def test_plan_csv_uses_default_out_dir(self):
         csv_text = (
@@ -503,7 +503,7 @@ class PlanAndGuards(OfflineCLI):
         self.assertEqual(code, 0, out)
         doc = json.loads(out)
         self.assertFalse(doc["within_budget"])
-        self.assertEqual(doc["estimate"]["total_cny"], 1.8)
+        self.assertEqual(doc["estimate"]["total_cny"], 1.2)
         self.assertIn("budget_note", doc)
         self.assertNotIn("requests", doc)
         self.assertIsNone(arkgen.cmd_models(None)["default_max_cost_cny"])
@@ -560,7 +560,7 @@ class PlanAndGuards(OfflineCLI):
         self.assertEqual(doc["requests"], 1)
         self.assertEqual(doc["succeeded"], 1)
         self.assertEqual(doc["reused"], 5)
-        self.assertEqual(doc["cost_estimate_cny"], 0.18)
+        self.assertEqual(doc["cost_estimate_cny"], 0.12)
         self.assertEqual(len(sent), 1)
         self.assertNotIn("records", doc)
         self.assertNotIn("images", doc)

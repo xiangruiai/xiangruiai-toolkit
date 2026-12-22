@@ -13,11 +13,14 @@ python3 -B scripts/ecommerce.py setup
 - WorkBuddy 默认 `~/.workbuddy/skills`，可指定 `WORKBUDDY_HOME`。Codex 默认 `~/.agents/skills`，已有 Codex 专属安装时复用其位置。Claude 看 `CLAUDE_CONFIG_DIR` 或 `~/.claude/skills`。Gemini 用 `~/.gemini/skills`。`--dest` 指向 skills 父目录。升级先确认目的地，保留 `previous_version_backup` 和本地扩展。仅安装本技能的公开清单。
 - `ready` 表示依赖齐备。`key_configured` 与 `ark_api.configured` 表示能否在本机读取方舟配置。`--skip-key-check` 时为 null。自检绝不为验证密钥而生成图片。
 - 缺依赖时复用已有解释器，或在技能目录之外执行 `python3 -m venv "$ENV_DIR"`，再用 `"$ENV_DIR/bin/python" -m pip install -r requirements.txt`。Windows 解释器是 `Scripts\python.exe`。用同一解释器重跑自检、安装和任务。
-- 首次安装缺 Key 时立即提醒员工“电商美工已安装。在线编辑需要你有权使用的火山方舟 API Key，请填在本机隐藏输入框，不要发送到聊天。现在不会上传图片或扣费。”执行 `auth --gui`，交互终端也可用 `auth`。仅明确换号才加 `--replace`。无安全输入就使用宿主秘密变量。
+- `install.py` 默认在支持的本机桌面缺少凭据时弹一次隐藏输入框。只复制文件的宿主在首次安装后运行 `setup --prompt-key`。已经配置就复用，取消后不立即重弹。使用者说“配置 API”时可再运行 `setup --prompt-key`。要更换已有密钥，需用户明确要求后才运行 `auth --gui --replace`。
+- 安装时 `--no-prompt` 仅检查，`--skip-key-check` 跳过检查和弹窗。普通 `setup` 不弹窗。`key_prompt` 的 `configured` 表示已保存，`already_configured` 表示沿用，`cancelled` 表示稍后配置，`unavailable` 或 `needs_attention` 时读 `next`。远程、持续集成或无桌面时使用交互终端 `auth` 或宿主秘密变量 `ARK_API_KEY`。不要在聊天或命令参数填写密钥。
 - 方舟凭据按 `ARK_API_KEY`、显式 `ECOMMERCE_ARK_KEY_FILE` 或本地 `~/.workbuddy/credentials/ark.json`、`~/.config/ecommerce-artwork/ark.json` 查找。新配置用 `auth --provider ark --gui` 或秘密变量。避免不可信共享机器及会同步的目录。仅受控的宿主秘密管道可用 `--stdin`。
 - 图片和回执存本机。默认数据根目录为 macOS 的 `~/Library/Application Support/ecommerce-artwork`、Windows 的 `%LOCALAPPDATA%\ecommerce-artwork`、Linux 的 `$XDG_DATA_HOME/ecommerce-artwork` 或 `~/.local/share/ecommerce-artwork`。可用绝对路径 `ECOMMERCE_ARTWORK_HOME` 指定私有数据根。不要换工作区、移动回执或删除账本来绕过待核。`inspect --work` 只改变预检位置。桌面被重定向时可用绝对路径 `ECOMMERCE_ARTWORK_DESKTOP` 指向真实桌面。
 
 ## 自然语言选图
+
+收到“美化”“美美化”“抠图”或当前任务对应的商品原片时，先检查实际附件和可复用结果。明确的商品美化直接按默认标准开始。效果截图仅用于说明，用户只问图片内容时不启动修图。宿主没有接收到只发图的消息时，让用户随图说“美化”。`美化`、`美美化`、`抠图` 和 `beautify` 是 `cutout` 的等价命令，遵守同样的收费确认条件。
 
 ```sh
 "$PY" -B scripts/ecommerce.py inspect --input "$FILE"
@@ -72,7 +75,7 @@ python3 -B scripts/ecommerce.py setup
 以下为有品牌符号和吊牌的杯子示例。命令中的 `$FILE` 是本次原片，`$CODE` 是刚才预演返回的 `expect`，`$CAP_CNY` 为已确认的人民币上限，不能把密钥放进这些参数。
 
 ```sh
-"$PY" -B scripts/ecommerce.py quote --input "$FILE" --out "$WORK/cup" --model 5.5 \
+"$PY" -B scripts/ecommerce.py quote --input "$FILE" --out "$WORK/cup" --model flash \
   --subject "一只带盖杯" --count 1 --issue brand --issue tag \
   --remove "杯底商标、纸吊牌和专用挂绳、桌面" --keep "盖子、把手、磨砂质感与浮雕花纹"
 ```
@@ -80,15 +83,15 @@ python3 -B scripts/ecommerce.py setup
 从 `requested`、`unique_images`、`local`、`reused`、`skipped`、`price_breakdown` 与 `estimate.total_cny` 读取范围和金额。`images_to_send` 为预计提交的参考图总次数，`to_generate` 才是新增请求数，重复项已包含在复用项中。报价当下的支出为零。无密钥时只能估价，先处理本机配置再报价。已有待核请求看[查账和恢复](generation.md)。仅当用户同意本次具体范围和报价后执行下一条。
 
 ```sh
-"$PY" -B scripts/ecommerce.py cutout --input "$FILE" --out "$WORK/cup" --model 5.5 \
+"$PY" -B scripts/ecommerce.py cutout --input "$FILE" --out "$WORK/cup" --model flash \
   --subject "一只带盖杯" --count 1 --issue brand --issue tag \
   --remove "杯底商标、纸吊牌和专用挂绳、桌面" --keep "盖子、把手、磨砂质感与浮雕花纹" \
   --confirmed --expect "$CODE" --max-cost-cny "$CAP_CNY"
 ```
 
 - 不加授权参数的 `cutout` 遇到新收费只返回报价并暂停。若无新增请求，可直接用 `cutout` 复用。不自动重试。预演码有效一小时，仅可使用一次。已报过的清单变动后需重新预演，不能将旧同意移到新清单。
-- 报价及执行同时换成 `--model flash` 使用 Seedream 5.0 Flash。单张需要同条件对比时，用 `--compare` 替代 `--model 5.5`。返回 `comparison.png` 及 `5.5`、`flash` 两个独立目录，分别复核，选定其中一个目录 `audit` 和打包。不得将两个候选混在同一批成品里。
-- `--size 1600x1600` 指生成尺寸，`--sizes 1088,1600` 指本地交付尺寸。`--transparent` 要求真实透明度，`--white-only` 只要白底。原始普通照片要透明图请选择 5.5。`--count 2` 是件数提示。
+- 未指定模型时，报价、执行和精修均默认 Seedream 5.0 Flash。仅用户明确指定 5.5 时，报价和执行同时改成 `--model 5.5`。用户明确要求同条件对照时，用 `--compare` 替代 `--model flash`。返回 `comparison.png` 及 `5.5`、`flash` 两个独立目录，分别复核后择一交付。不得将两个候选混在同一批成品里。
+- `--size 1600x1600` 指生成尺寸，`--sizes 1088,1600` 指本地交付尺寸。`--transparent` 要求真实透明度，`--white-only` 只要白底。原始普通照片要透明图时先说明 Flash 限制。用户选定 5.5 后单独报价。`--count 2` 是件数提示。
 - 同类整批的报价与执行都换成 `--folder "$ORIG" --recursive --inventory "$INVENTORY"`。`$INVENTORY` 是初始 `inspect` 返回的清单文件。只处理部分时用明确的 `--input` 列表或分组清单。需求各异用[逐图计划](generation.md)。最后按最初整批清单合并。`--workers` 范围 1–4，默认 2。
 - `cutout` 已包含排版。部分成功后保留原计划和输出，先查账，再按原参数重新预演。已有成功且校验一致的图可复用。别因换尺寸或重做对照页重新调用收费服务。
 
