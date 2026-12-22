@@ -1,105 +1,180 @@
 # 电商美工操作手册
 
-从本技能目录运行，输入和输出优先用绝对路径。所有路径按参数传递，文件名中的引号和符号不得拼成可执行代码。
+从本技能目录运行，输入和输出优先用绝对路径。所有路径按参数传递，文件名中的引号和符号不得拼成可执行代码。本技能不做本地抠图、不用佐糖；改图只走整图生成式重绘——首选火山方舟 Seedream 5.5 API（`arkgen.py`，按张计费、先报价）或平台内置图像编辑工具，生成后的对齐/纯白归一/导出/指标由 `finalize.py` 在本地 0 费用完成。
 
-## 首次配置
+量产批量按同一条链路走：`arkgen.py generate --plan`（逐图提示词的 JSONL/CSV 计划，支持断点续跑、预算上限、meta 复用）→ `finalize.py --input-dir`（批量收尾、输出 `auto_verdict` 预判与 `--report` 留痕）。
+
+> 所有命令在缺省环境可能没有 Pillow/NumPy/SciPy；本地收尾类脚本请用已装依赖的解释器（如 `PYTHONPATH=<site-packages> python3 -S -B …`），`arkgen.py` 只用标准库。
+
+## 首次配置与自检
 
 ```sh
 python3 -B scripts/ecommerce.py setup
-python3 -B scripts/ecommerce.py doctor
-python3 -B scripts/ecommerce.py auth --gui
-python3 -B scripts/ecommerce.py doctor --verify
+python3 -B scripts/ecommerce.py version
+python3 -B scripts/arkgen.py models
 ```
 
-- `setup` 检查 Node.js、npm 与 sharp，必要时按锁文件安装本机依赖；两者都会自动检查围巾/毛巾模式并返回 `scarf_mode.ready`、缺失包和修复指引，无需额外口令。`doctor` 只检查。加 `--skip-key-check` 可跳过凭据检查，不能据此声称已绑定账户。首次装依赖需要访问 npm，图片不会上传。
-- 只有需要首次绑定时才用 `auth --gui`。它先向佐糖查余额，再写入系统凭据库，最后回读确认。用户决定换号才加 `--replace`。已有宿主秘密变量 `PICWISH_API_KEY` 时优先使用它，在原宿主更新。`doctor --verify` 仅查询余额。不要显示密钥、签名地址或完整服务端返回。
-- macOS 用钥匙串，Windows 用凭据管理器，Linux 桌面用 Secret Service 与 `secret-tool`，弹窗还需 `zenity`。无 GUI 可在交互终端执行 `auth` 隐藏输入，或让宿主管理秘密变量。`auth --stdin` 只接可信秘密管道，禁止把密钥放在命令行、重定向文本或普通聊天里。
-- 运行目录默认是用户数据目录下的 `ecommerce-artwork`，macOS 在 `~/Library/Application Support`，Windows 在 `%LOCALAPPDATA%`，Linux 在 `$XDG_DATA_HOME` 或 `~/.local/share`。托管技能可复用宿主分配的运行目录。设置 `ECOMMERCE_ARTWORK_HOME` 可指定独立的绝对路径。不要放入公开仓库、交付目录或多人共享盘。
+- `setup` 返回 `skill_version`、`dependencies`（Pillow / NumPy / SciPy 是否就绪及安装命令）、`ark_api`（`configured`、`key_source`、`default_model=doubao-seedream-5-5-261028`、`default_size=1600x1600`，**不含 Key 明文**）、`local_cutout=false`、`zuotang_api=false`。不联网、不上传图片。
+- 缺依赖时先征得用户同意再运行 `python3 -m pip install Pillow NumPy SciPy`，再复检。
+- Ark Key 配置（三选一，由用户在本机完成）：环境变量 `ARK_API_KEY`；文件 `~/.workbuddy/credentials/ark.json`（`{"api_key":"..."}`，`chmod 600`）；或 `ECOMMERCE_ARK_KEY_FILE` 指向的凭据文件。`arkgen.py` 与 `setup` 都**不会打印 Key**。
+- 运行目录默认是用户数据目录下的 `ecommerce-artwork`，macOS 在 `~/Library/Application Support`，Windows 在 `%LOCALAPPDATA%`，Linux 在 `$XDG_DATA_HOME` 或 `~/.local/share`。设置 `ECOMMERCE_ARTWORK_HOME` 可指定独立绝对路径。不要把运行目录或私有工作区放进交付目录、公开仓库或共享盘。
 
-## 报价、确认和交付
-
-单张与批量遵守相同流程。选择下列与需求对应的命令。`quote` 默认离线。计划收费时加 `--with-balance`，只查询可用余额，不上传图片。若全是本地任务，则不查账户。
+## 先识别、去重（0 费用）
 
 ```sh
-python3 -B scripts/ecommerce.py quote --input "/path/to/photo.jpg" --with-balance
-python3 -B scripts/ecommerce.py quote --desktop "黑杯" --with-balance
-python3 -B scripts/ecommerce.py quote --desktop-folder "新品" --with-balance
+python3 -B scripts/recognize.py --folder "/path/to/products" --recursive --work "$WORK"
+python3 -B scripts/recognize.py --input "/path/to/a.jpg" "/path/to/b.jpg" --work "$WORK"
+python3 -B scripts/recognize.py --folder "/path/to/products" --recursive --work "$WORK" --vision
 ```
 
-把张数、范围、拟用接口、单价、预计总算粒和 `pricing.summary` 发给用户，等待本次明确确认。比如“新品 60 张，重复 10 张，可本地处理 10 张。其余 40 张交给佐糖普通抠图，每张 0.5 算粒，预计 20 算粒，折合 ¥1.58。余额足够，需另付 ¥0.00。确认后执行。”
+- 本地生成 25 张一页的联系表 `sheets.directory/sheet-*.jpg` 与 `sheets.index`（编号到原路径映射），只写私有 `$WORK`，不改原图、不上传。
+- `--vision` 为可选项：调用本机 macOS Vision 给出品类/眼镜/人物等线索，逐张运行较慢，不可用时直接看联系表；标签只是提示，不能据此自动删件或判定主体数量。
+- `--full` 才输出逐图标签，仅用于小批疑点；整批用默认摘要控制 token。
+- 去重示例（只读，不改文件）：
+  ```sh
+  cd "/path/to/products" && find . -type f \( -name '*.jpg' -o -name '*.jpeg' -o -name '*.png' -o -name '*.webp' \) -print0 | xargs -0 md5 -r > "$WORK/md5.txt"
+  ```
+  同一 MD5 只需生成一次，其余位置复用结果。
 
-- `pricing.reference_cost_cny` 按公开永久包折算，`pricing.additional_cash_cny` 是考虑余额后估计的新增现金。两者不要相加。后者为空时不能报零。无凭据、余额不足、查询失败或有待核账的任务时不发可用确认码。
-- 有足额余额时 `expect` 是本次报价的一次性确认码，由 Agent 保管。它不能代替用户确认。收到确认后使用原始清单，把原值传入 `$EXPECT`，用户确认的算粒上限传入 `$CAP`。`--confirmed` 表示已取得用户对该笔报价的同意。不得把后续收费默认算进来。
-- 报价绑定账户、计划、输入、报价依据和金额。提交前再次校验余额，同一确认码只能用于一次收费执行。即使上次未扣成功，也先复核已有回执，再为剩余工作重新报价。
-- 只改尺寸、复用底稿等零算粒任务可直接使用 `--max-credits 0`。即使用户给过长期预算，也不能跳过新收费的逐次报价。
+## 下单前报价（0 费用、不联网）
 
 ```sh
-python3 -B scripts/ecommerce.py cutout --desktop "黑杯" --expect "$EXPECT" --max-credits "$CAP" --confirmed
-python3 -B scripts/ecommerce.py cutout --desktop-folder "新品" --expect "$EXPECT" --max-credits "$CAP" --confirmed
-python3 -B scripts/ecommerce.py cutout --input "/path/to/master.png" --max-credits 0 --sizes 1600 --jpg
+python3 -B scripts/arkgen.py estimate --size 1600x1600 --batches 100
+python3 -B scripts/arkgen.py models
 ```
 
-| 输入或选项 | 含义 |
+- `estimate` 输出：`output_pixels`、`output_tier`、`output_unit_cny`、`inputs_cny`、`outputs_cny`、`total_cny`、`per_batch.total_cny`，以及 `quote_rule`。
+- 内置价表（2026-12-22 官方基础价，元）：Seedream 5.5 输入 0.05/张（含首张）；输出 ≤261 万像素 0.13、≤463 万 0.23、≤830 万 0.52；**1600×1600 单图编辑 0.18 元/张，2K 0.28 元/张**。5.0 pro 首张输入免费 / 其余 0.02、输出 0.30 / 0.60；5.0 flash 输入免费、输出 0.12；4.0 0.20。实际以方舟账单为准。
+- 先报“唯一图张数 × 单价 = 合计人民币”，用户确认后再 `generate`。
+- 批量不改用逐张命令：把唯一图写成 `--plan` 计划文件后先 `--dry-run`（0 费用逐行校验并汇总估价），再带 `--max-cost-cny <已确认金额>` 执行。`--max-cost-cny` 默认 50 元，预估超过会在发任何请求前报错；0 表示不限。
+
+## 生成式重绘（Seedream 5.5，唯一改图 CLI）
+
+```sh
+# 1) 先 dry-run 看模板提示词与估价（不发请求、不扣费）
+python3 -B scripts/arkgen.py generate \
+  --input "/path/to/orig.jpg" --out "$WORK/gen/D019.png" \
+  --subject "plaid wool scarf" \
+  --remove "brown-lens sunglasses; printed fashion photo card; hanging paper tag with string and round white bead; black handbag; gray woven sofa; wooden floor" \
+  --keep "same plaid pattern, same gradient from dark gray to light gray, same folds, same rolled top edge, same size and position in the frame" \
+  --fringe "fringe" \
+  --extra "Remove the gray mesh-like haze over the fringe and render clean individual strands with soft tapered tips." \
+  --dry-run
+
+# 2) 去掉 --dry-run 真跑（到这一步才联网、才计费）
+python3 -B scripts/arkgen.py generate \
+  --input "/path/to/orig.jpg" --out "$WORK/gen/D019.png" \
+  --subject "plaid wool scarf" --remove "…; …" --keep "…" --fringe "fringe" \
+  --extra "…" --meta "$WORK/gen/meta.jsonl"
+
+# 3) 小批量快捷：共用同一套提示词，每输入一次请求，输出 <stem>_gen.png（默认 4 并发）
+python3 -B scripts/arkgen.py generate --input a.jpg b.jpg --out-dir "$WORK/gen" \
+  --subject "…" --remove "…" --fringe "…" --meta "$WORK/gen/meta.jsonl"
+
+# 3b) 量产批量：--plan 计划文件（每张唯一图一行、各自提示词；JSONL 或 CSV）
+# 字段：input（必填，路径或数组）、subject 或 prompt（二选一，或 prompt_file）、
+#       remove/keep/label/fringe/extra、out、model、size、background、skip
+echo '{"input": "orig/D019.jpg", "subject": "plaid wool scarf", "remove": "sunglasses; hanging paper tag with string and round white bead; wooden floor", "keep": "same plaid pattern, folds, rolled top edge, colors", "fringe": "fringe", "extra": "Remove the gray mesh-like haze over the fringe.", "out": "gen/D019.png"}' > "$WORK/plan.jsonl"
+echo '{"input": "orig/D013.jpg", "subject": "navy knit beanie", "remove": "paper price tag with string; wood table", "fringe": "none", "out": "gen/D013.png"}' >> "$WORK/plan.jsonl"
+# 先 dry-run 逐行校验 + 汇总估价（0 费用；大计划只回 sample，加 --verbose 才展开全部）
+python3 -B scripts/arkgen.py generate --plan "$WORK/plan.jsonl" --out-dir "$WORK/gen" \
+  --meta "$WORK/gen/meta.jsonl" --dry-run
+# 用户确认后真跑：--skip-existing 断点续跑；--max-cost-cny 覆盖用户已确认预算
+python3 -B scripts/arkgen.py generate --plan "$WORK/plan.jsonl" --out-dir "$WORK/gen" \
+  --meta "$WORK/gen/meta.jsonl" --skip-existing --max-cost-cny 180
+# CSV 也可：表头 input,subject,remove,keep,fringe,extra,out（字段为空则用模板默认/CLI 默认）
+
+# 4) 多参考图融合/多角度：一次请求带多张图，最多 10 张
+python3 -B scripts/arkgen.py generate --input front.jpg back.jpg --bundle \
+  --out "$WORK/gen/fused.png" --prompt-file "$WORK/prompt.txt"
+
+# 5) 透明底素材（非白底交付用；需逐块检查孤立残片）
+python3 -B scripts/arkgen.py generate --input orig.jpg --out "$WORK/gen/cut.png" \
+  --subject "…" --remove "…" --background transparent --output-format png --flatten-white
+```
+
+| 参数 | 含义 |
 | --- | --- |
-| `--input` | 一个或多个指定文件。支持单帧 JPEG、PNG、WebP |
-| `--desktop` | 桌面单张图片名，可以省略唯一匹配的扩展名。没有准确匹配时根据 `choices` 澄清 |
-| `--folder`、`--desktop-folder` | 选一个具体的商品目录。`--recursive` 才包含子目录，跳过隐藏项、链接和识别出的历史结果目录 |
-| `--person` | 用户明确需要人像时才选。物品默认 `object` |
-| `--scarf` | 强制围巾/毛巾主体分离与缝制标签去字；依赖或识别不可用就停止，不静默出图 |
-| `--scarf-mask` | 仅配合单图 `--scarf` 使用已人工核对的同尺寸配件移除蒙版 |
-| `--no-scarf-auto` | 关闭围巾/毛巾自动路由，维持普通物品流程 |
-| `--max-credits 0` | 只接受无需新上传的任务。有新收费项就停在报价，不会自动拆单 |
-| `--out`、`--sizes`、`--jpg` | 新建输出目录，不能在批量输入目录内。尺寸如 `1088,1600`，最多 8 个，范围 256 到 4096。`--jpg` 在 PNG 外补白底 JPG |
-| `--angle` | 只用于一张已目测的图，单位为度，正值顺时针。只改变本地排版 |
-| `--work` | 专用的任务与回执目录。报价、提交、恢复和重用须保持同一目录。默认是运行目录里的 `workspace` |
+| `--input/-i` | 一张或多张原图。默认每张独立一次请求；加 `--bundle` 时作为同一次请求的多张参考图。与 `--plan` 二选一 |
+| `--plan` | 批量计划文件（JSONL / JSON 数组 / CSV）：每行一张唯一图，字段 `input`（必填）、`subject` 或 `prompt`/`prompt_file`、`remove/keep/label/fringe/extra`、`out`、`model/size/background`、`skip`；相对路径相对计划文件目录。全部行在花钱前校验，任何一行有错整批不发出 |
+| `--out` / `--out-dir` | 输出文件 / 输出目录（批量必填 `--out-dir`；`--plan` 行未写 `out` 时输出到 `--out-dir/<stem>_gen.png`；已存在同名输出先报错，需 `--overwrite` 或 `--skip-existing`） |
+| `--prompt` / `--prompt-file` | 完整提示词（与模板参数二选一优先）；不传时用 `--subject` 触发内置模板 |
+| `--subject` | 商品名（英文更稳）；内置模板必填 |
+| `--remove` | 要移除的外物清单，分号分隔；漏列会残留 |
+| `--keep` | 锁定商品特征（默认 `same material, same pattern, same colours, same proportions`），模板会自动加“不移动/旋转/缩放/裁切/镜像/重排、保持构图” |
+| `--label` | 标签句；默认自动“缝制标留白、整图零文字”；`none` 去掉该句（无标签商品）；也可传自定义句（支持 `{subject}` 占位） |
+| `--fringe` | 边缘/流苏词（默认 `fringe, edges`）；`none` 去掉“silhouette/corners/edges”句 |
+| `--extra` | 追加一句话（如灰影句、特定材质要求） |
+| `--model` | 默认 `doubao-seedream-5-5-261028`；其它见 `models` |
+| `--size` | 默认 `1600x1600`（2.56M 像素，落 0.13 元档）；可 `1K/1.5K/2K` 或 `WxH`；仅需 2048 大图时用 `2K`（+0.10 元） |
+| `--background` | `opaque`（默认，白底交付用）/ `transparent`（透明素材；须 `--output-format png`）/ `auto` |
+| `--output-format` | `png`（默认）/ `jpeg` |
+| `--response-format` | `b64_json`（默认，直接落盘）/ `url` |
+| `--bundle` | 把全部 `--input` 作为同一次请求的多参考图 |
+| `--concurrency` | 批量并发（默认 4；官方限流 50 IPM） |
+| `--timeout` / `--retries` | 单次超时秒数（默认 300）/ 429、5xx、网络错误重试次数（默认 1；4xx 不重试） |
+| `--flatten-white` | 透明底输出时另存 `<stem>_white.png`（合成纯白底，需要 Pillow） |
+| `--skip-existing` | 输出已存在的条目跳过且不发请求（断点续跑）；与 `--overwrite` 互斥 |
+| `--max-cost-cny` | 本次预估费用上限，默认 `50` 元；超限在发任何请求前报错；`0` = 不限。确认预算后显式传入 |
+| `--allow-repeat` | 忽略 `--meta` 中同输入+同提示词的既有结果，强制重新生成（默认复用旧结果、0 费用） |
+| `--meta` | 追加写入 jsonl：提示词、usage、输出路径/尺寸/模式、估算费用、耗时、`input_md5`、`prompt_sha1`；并作为下次运行的复用索引 |
+| `--overwrite` | 允许覆盖已存在输出（与 `--skip-existing` 互斥） |
+| `--verbose` | 打印全部请求与完整 `records`/`images`/`usage`（大 batch 默认只给摘要、样本与 `issues`） |
+| `--dry-run` | 只校验参数并打印模板提示词、请求规划与估价，不发请求、不扣费；大计划默认 `sample` 5 条 |
 
-原图有方向或常见隐私元数据时尽量转为校正过的 PNG 工作副本。含敏感内容的图片仍须在上传前自行确认。简易入口对需要上传的图片按最长边 4096 像素、10 MB 保守检查。无法读取、纯色空图、极少透明点或不明确的透明度会被列入检查。`by_kind.white-check` 仅表示四周接近白色，需另看内部和主体细节。若原片已符合要求，先从收费清单排除或使用可用的透明底稿。
+- 脚本固定 `watermark=false`、`stream=false`；401/429/400 会返回带提示的中文错误（`{"ok":false,"error":…}`，退出码 2）。批量部分失败时 `ok=false`、成功产物仍落盘、错误列在 `errors`。
+- `--plan`/批量汇总：`planned/requests/succeeded/failed/reused/skipped/images_count/cost_estimate_cny/pre_estimate_cny/max_cost_cny/errors`；≤3 张或加 `--verbose` 才返回完整 `records/images/usage/skipped_list/reused_list`，大 batch 只给 `skipped_sample/reused_sample`。
+- 复用规则：同一 `--meta` 里查 `(输入 MD5 列表, prompt_sha1, model, size, background)` 都相同的成功记录 → 直接把旧输出复制到新目标，不发请求、不扣费；同一批计划内这几项也完全相同的多行只发一次请求，其余复用首件结果（计入 `reused`）；原文件被删或换提示词则正常生成。输出先写同目录临时文件再原子替换，响应不是有效 PNG/JPEG 时直接报错不落盘。
+- 提示词结构、参数边界、模型选型与实测记录见[生成式清字与去挂牌](generation.md)。
 
-**看懂报价**　`items` 是纳入计划的行数，`excluded` 是排除数，`unique_jobs` 是去重后的任务数。`phases.local` 表示本地处理，`saved` 表示已下载，`new` 表示需要新提交。相同内容和操作只创建一次任务，重复文件在清单里保留各自的对应关系。`new_credits` 只计算新任务。输入、处理方式或缓存变化都可能改变确认码，需要重新核对。
-
-**看懂结果**　`results.first.white`、`alpha`、`master` 分别指首张白底、透明图和原尺寸透明稿。`results.directory` 为输出目录。`results.framed` 是已排版的独立图数。批量每 25 张出一页预览。`charged` 为本次核对后的算粒，`null` 表示不能确定。若多人共用同一 API 账户，同时扣费可能导致差额无法核对。预算检查使用已知单价，无法替服务方锁定单价。
-
-## 围巾 / 毛巾本地模式
-
-```sh
-python3 -B scripts/ecommerce.py cutout --input "/path/to/scarf.png" --scarf --max-credits 0 --out "/path/to/new-output"
-python3 -B scripts/ecommerce.py cutout --input "/path/to/scarf.jpg" --scarf --scarf-mask "/path/to/reviewed-mask.png" --max-credits 0 --out "/path/to/another-output"
-python3 -B scripts/scarf.py --doctor --work "/path/to/private-workspace"
-```
-
-- 仅 macOS 提供自动分类和 OCR。像素处理依赖 Pillow、NumPy、SciPy，编译系统 Vision 封装需要 Swift；`setup` 和 `doctor` 自动返回 `scarf_mode.pixel_ready` 与 `vision_ready`。`ready=false` 时读取 `next`；`missing_packages` 非空则先取得用户同意，再执行 `install_command` 并重新 `setup` 复检。缺依赖不会影响普通抠图，明确 `--scarf` 时会停止并说明原因。
-- 白底图通过色差分离主体，透明底稿沿用有效 alpha。普通照片若需线上抠图，仍先走普通 `cutout` 的报价与确认；本地后处理本身不联网、不扣算粒。
-- 分离的配件和外挂吊牌整体移除；缝制标签只去文字。与主体接触的配件、相近大小的多个主体和未分离眼镜会触发复核。`--scarf-mask` 必须是用户已经核对的同尺寸灰度蒙版，白色区域表示要移除的配件，不能拿它批量套用。
-- OCR 使用 320 像素图块、280 步长、4 倍放大和 0/90/180/270 四个方向。合并图虽能减少调用，但实测会漏小字，因此不采用。识别结果按图块内容、清理后的 alpha 和 Swift 脚本哈希缓存，成品底稿还校验算法版本与输出 SHA256；重复导出不会重新识别。
-- `label_text.ocr_sheets` 是本次使用的识别页数，不代表联网次数或算粒。`status=ready_for_review` 仍需人工看图；`needs_review` 不会生成自动成品。
-
-## 中断后怎样避免重复扣点
-
-1. 先看 JSON。`needs_authorization` 要核对授权范围和报价，`key_configured=false` 要配置账号。`not_submitted` 表示没有开始新的创建请求。`partial` 说明有未处理项。`ready_for_review` 表示文件已生成，仍需目检。
-2. 出现 `billing_hold` 或 `unsettled_plan`，使用它给出的原计划号。其他中断用原任务 `plan`，不要用 `expect`。保持同一个账号和工作目录，执行 `python3 -B scripts/ecommerce.py resume --plan "$PLAN"`。这条命令只查询、取回和核对已发任务，不会新建收费任务。
-3. `counts.saved` 是已下载数量，`remaining_new` 是还没提交的数量。结算恢复后重新报价，已保存项目会命中缓存。全部已保存时用 `cutout` 和原输入、`--max-credits 0` 重新排版。若结果目录已创建，选新的目录。
-4. 创建超时且没有任务号、计费偏差、账号不符、签名过期或明确失败时保留 `workspace` 下的任务和原始回执。按提供方后台核对时间、任务、实际扣费与可恢复结果。不要删回执、换工作目录或自动重发。未查清时报告未解决项。
-5. 退出码 0 表示命令执行完毕，仍需看 `verified` 或状态字段。1 表示部分失败、有待核项或费用未清，2 表示输入或环境错误，3 表示缺少授权、凭据或需恢复。任何非零返回先读本次结果。
-
-## 进阶操作
-
-一般用 `ecommerce.py`。特定需求和成本有授权时才用 `artwork.py` 选择[其他接口](picwish.md)。该入口按原文件提交，须先自行检查方向、元数据、尺寸和蒙版。`--work` 使用与简易入口相同的私有 workspace 路径，避免丢失已有回执。
+## 本地收尾（0 费用）：对齐、纯白归一、导出
 
 ```sh
-python3 -B scripts/artwork.py estimate --total 4000 --skipped 800
-python3 -B scripts/artwork.py plan --work "$WORK" --input "$PHOTO" --route correct --with-balance
-python3 -B scripts/artwork.py status --work "$WORK" --plan "$PLAN"
-python3 -B scripts/artwork.py run --work "$WORK" --plan "$PLAN" --max-credits "$CAP" --expect "$EXPECT" --confirmed
-python3 -B scripts/artwork.py render --work "$WORK" --plan "$PLAN" --out "$OUT" --sizes 1088,1600 --proof --contact
+# 单图 + 有同批参考成品：对齐回参考规格，并输出 IoU / 质心漂移 / 面积比
+python3 -B scripts/finalize.py --input "$WORK/gen/D019.png" \
+  --reference "/path/to/同批交付参考.jpg" --out-dir "$WORK/final" --jpg --overwrite
+
+# 单图无参考：按目标尺寸输出（默认 1088,1600；主体长边约 90%，居中）
+python3 -B scripts/finalize.py --input "$WORK/gen/D019.png" \
+  --out-dir "$WORK/final" --sizes 1088,1600 --jpg
+
+# 批量收尾（量产用）：一次加载依赖逐张处理，只回紧凑汇总 + --report 留痕
+python3 -B scripts/finalize.py --input-dir "$WORK/gen" --strip-suffix _gen \
+  --out-dir "$WORK/final" --sizes 1088,1600 --jpg --report "$WORK/final/qc.json"
 ```
 
-`plan --with-balance` 在本机准备计划并只读查余额，`status` 查看本地回执。先展示报价，等用户明确接受后才能运行 `run`。每次补做或改用其他接口都要为新增的费用重报。`render` 只对合适的透明底稿排版，其余结果按接口单独检查。`plan --csv` 接受表头 `source,route,sku,slot,mask`，文件路径相对 CSV。`run` 和 `resume` 支持 `--workers 1` 到 `4`，默认 1，第一张先单独结算。并发时一组里已发出的请求仍可能完成。
+| 参数 | 含义 |
+| --- | --- |
+| `--input` | 一张或多张生成结果图（白底、不透明）；给多张即批量。脚本不做抠图，透明底请先用 `arkgen.py --flatten-white` 合成白底 |
+| `--input-dir` | 批量：处理该目录下匹配 `--pattern` 的图片（非递归） |
+| `--pattern` | `--input-dir` 的文件模式，默认 `*.png,*.jpg,*.jpeg`，逗号分隔 |
+| `--strip-suffix` | 输出名去掉输入文件名中的该后缀（如 `_gen`：`D019_gen.png` → `D019_1088.png`） |
+| `--out-dir` | 必填。输出目录，不存在会创建 |
+| `--reference` | 同批参考成品（白底 JPG/PNG），用于按主体包围盒缩放/平移对齐并计算保真指标；**仅单图模式** |
+| `--sizes` | 逗号分隔输出尺寸（256–4096，去重）；与 `--reference` 同用且省略时按参考图尺寸输出；无参考时默认 `1088,1600` |
+| `--stem` | 输出文件名前缀，默认用输入文件名；**仅单图模式** |
+| `--jpg` | 同时输出质量 95 的白底 JPG |
+| `--overwrite` | 允许覆盖同名输出；不加时先预检全部冲突、有冲突即报错（不写任何文件） |
+| `--report` | 批量：把完整逐图结果（含 `review_note`、`reference_metrics`、`isolated_islands`）写入该 JSON 文件 |
+
+- 处理内容：① 把与画幅连通的近白背景（RGB ≥232 且通道差 ≤18）归一为 `#FFFFFF`；② 用非白主体包围盒对齐参考图并像素级重采样；③ 输出 PNG/JPG；④ 报告未与主体连通的独立块（`isolated_islands`）；⑤ 给出 `auto_verdict`（`pass`/`warn`/`fail`）与 `auto_reasons`。**不联网、不上传、不生成、不调用任何接口、0 费用。**
+- 单图输出 JSON：`outputs[]`、`reference_metrics`（`iou`、`centroid_drift_px`、`area_ratio`、`scale`、`reference_bbox`、`generated_bbox_aligned`）、`white`（`corner_means`、`pure_white_ratio`、`background_ffffff`）、`isolated_islands`（`count`、`main_area`、`items[{area,bbox}]`，最多 5 项）、`review_note`、`auto_verdict`、`auto_reasons`、`manual_review_required=true`、`new_credits="0"`、`network=false`、`cutout_applied=false`。
+- 批量输出 JSON：`status`（`ok`/`partial`）、`total`、`pass`/`warn`/`fail`、`errors`、`issues_total`、`issues`（非 pass 条目，最多 50）、`error_items`、`report`；≤8 张给 `items`，大 batch 给 `sample`（前 3 条）。条目字段：`input`、`stem`、`auto_verdict`、`auto_reasons`、`outputs`、`outputs_jpg`、`white_ok`、`isolated_islands`、`review_note`。
+- `auto_verdict` 规则：`background_ffffff=false`、`iou<0.95`、`area_ratio<0.88 或 >1.15` → `fail`；`iou<0.98`、`centroid_drift_px>3`、`area_ratio<0.95 或 >1.05`、`isolated_islands>0` → `warn`。**只是数值预筛，不替代 6–8x 目检。**
+- 退出码：`0` 成功；`2` 输入/参数/输出错误（批量中任一图处理出错时返回 `2`，其余已处理项仍写入并计入汇总）。
+- 验收阈值：对齐后 `iou` 目标 ≥0.98（最低 0.95）；`centroid_drift_px` 目标 ≤3（若参考图是清理前带灰影/残片的旧成品，去灰影本身会改变质心，需结合 `iou`、包围盒与目检判断并记录原因）；`area_ratio` 接近 1；`background_ffffff=true`；`isolated_islands.count>0` 时逐块对照原图确认（独立小件保留、生成残片返工）。再按[质检与修边](quality.md)做 6–8x 目检。
+
+## 交付与替换
+
+- 替换交付件前，把旧文件备份到独立目录并保留相对路径；替换后核对两处 MD5/SHA 一致；原图目录不动。
+- 批量交付默认同时给完整原图与完整成品两套，源目录、文件名一一对应。
+- 失败样例、对照图、提示词与指标留档在独立测试/工作目录，不混入交付目录。
 
 ## 离线回归
 
 ```sh
-python3 -B scripts/ecommerce.py setup --skip-key-check
+python3 -B scripts/ecommerce.py setup
 python3 -B -S -m unittest discover -s tests -v
 ```
 
-测试使用合成图和模拟服务，不读取真实密钥，不验证线上扣费或第三方服务效果。
+测试使用合成图与假 HTTP 响应，不读取真实 Key、不联网、不产生费用；生图效果以实际出图与 6–8x 验收为准。

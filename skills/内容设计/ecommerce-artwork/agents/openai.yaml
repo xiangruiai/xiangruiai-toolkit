@@ -1,4 +1,4 @@
 interface:
   display_name: "电商美工"
-  short_description: "单张或批量抠图，扣费前报算粒和人民币，交付白底主图与透明底稿"
-  default_prompt: "用 $ecommerce-artwork 把这张商品图抠出来，需要算粒就先报算粒和人民币，等我确认。给我白底主图和透明图。"
+  short_description: "全品类商品图生成式精修：零文字、去挂牌、纯白底、对齐验收；Seedream 5.5 或平台内置，不做本地抠图、不用佐糖"
+  default_prompt: "用 $ecommerce-artwork 处理这些商品图：先本地 0 费用识别、去重并列出需要处理的唯一图；用 Seedream 5.5（scripts/arkgen.py，1600x1600 单图编辑 0.18 元/张）或平台内置图像编辑做整图生成式重绘（零文字、去挂牌、毛边灰影），不做本地抠图、不用佐糖；生成前用 arkgen.py estimate 或对 --plan 做 --dry-run 报张数×单价并等确认，批量用 --plan + --meta + --skip-existing + --max-cost-cny（默认 50 元上限）执行；生成后本地 finalize 对齐回规格、纯白归一，批量用 finalize --input-dir 一次收尾并按 auto_verdict/issues 做 6–8x 验收（含 isolated_islands 残片检查）。"
