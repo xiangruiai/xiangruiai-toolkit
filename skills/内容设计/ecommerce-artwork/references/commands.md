@@ -1,6 +1,6 @@
 # Agent 操作手册
 
-以下从已安装的技能目录运行。`$PY` 为通过自检的 Python 3.9+，`$ORIG` 是原图文件夹，`$WORK` 为独立、私有、持久的本次工作目录。路径可含空格。命令由 Agent 填写真实路径和用户已确认的预算，不让用户照抄变量。
+以下从已安装的技能目录运行。`$PY` 为通过自检的 Python 3.9+，`$ORIG` 是原图文件夹，`$WORK` 为独立、私有、持久的本次工作目录。路径可含空格。命令由 Agent 填写真实路径和用户给出的预算（如有），不让用户照抄变量。
 
 ## 安装与凭据
 
@@ -20,7 +20,9 @@ python3 -B scripts/ecommerce.py setup
 
 ## 自然语言选图
 
-收到“美化”“美美化”“抠图”或当前任务对应的商品原片时，先检查实际附件和可复用结果。明确的商品美化直接按默认标准开始。效果截图仅用于说明，用户只问图片内容时不启动修图。宿主没有接收到只发图的消息时，让用户随图说“美化”。`美化`、`美美化`、`抠图` 和 `beautify` 是 `cutout` 的等价命令，遵守同样的收费确认条件。
+收到“美化”“美美化”“抠图”或当前任务对应的商品原片时，先检查实际附件和可复用结果。明确的商品美化直接按默认标准开始。效果截图仅用于说明，用户只问图片内容时不启动修图。宿主没有接收到只发图的消息时，让用户随图说“美化”。`美化`、`美美化`、`抠图` 和 `beautify` 等同于 `cutout`。日常执行带 `--direct`。用户明确只想问价时才改用 `quote`，不上传。
+
+已经看清的单张附件直接使用下方单图命令。需要定位文件、检查目录或放大局部时才单独预检。
 
 ```sh
 "$PY" -B scripts/ecommerce.py inspect --input "$FILE"
@@ -45,7 +47,7 @@ python3 -B scripts/ecommerce.py setup
 
 ```sh
 "$PY" -B scripts/ecommerce.py inspect --input "$FILE" --zones bottom-left,top-right,center
-"$PY" -B scripts/ecommerce.py quote --input "$FILE" --out "$WORK/folded" \
+"$PY" -B scripts/ecommerce.py cutout --direct --input "$FILE" --out "$WORK/folded" \
   --subject "一件折叠的格纹衬衫" --issue overlay --issue packaging \
   --zones bottom-left,top-right,center --remove "左下整枚火焰章、右上角促销框、横跨衣身的一次性束带及阴影" \
   --keep "原折叠角度、领型、门襟、纽扣、格线方向和间距"
@@ -55,7 +57,7 @@ python3 -B scripts/ecommerce.py setup
 
 - 浮在画面上的火花、无字奖章、图框、价格气泡和宣传图标用 `--issue overlay`。保留商品本身的普通印花和装饰。包装纸带、一次性固定件用 `--issue packaging`，真实背带、腕绳和绳结要留。
 - 多层标签用 `--issue tag`。例如 `--zones right,bottom-right --remove "整叠深蓝吊牌、白卡、底卡、专用扣绳和阴影，外侧还原背景，内侧照原褶皱续接绒毛"`。区分外挂卡片和缝进面料的标体。卡片跨过商品轮廓时逐层核对，不留边角。
-- 只说“抠图”保持原摆法。用户明确要求“展开做平铺”才在同一张原图的报价和执行参数中加 `--view flat-lay --reference "$SAME_ITEM_FLAT"`。先目检确保第二张是同款同色且真实展开的参考。禁止拿别款、截图缩略图或复制原片代替。参考图一并交给方舟，先报清上传范围及费用，缺参考先停该张。
+- 只说“抠图”保持原摆法。用户明确要求“展开做平铺”才在同一张原图的报价和执行参数中加 `--view flat-lay --reference "$SAME_ITEM_FLAT"`。先目检确保第二张是同款同色且真实展开的参考。禁止拿别款、截图缩略图或复制原片代替。仅将用户指定的原片与同款参考图交给方舟，缺参考先停该张。
 - 遮挡只涉及可由相邻重复纹理验证的小片区域时，保留轮廓并重点复核。挡住无法确认的领型、结构或配件时标 `--issue occluded`，找到同款同色可靠参考后才附 `--reference` 继续。普通参考图不会触发展开。
 
 ## 本地收尾和复用
@@ -72,28 +74,27 @@ python3 -B scripts/ecommerce.py setup
 
 看图后决定本次处理标准。白底或透明原图上有字、品牌标识、吊牌或道具时，分别明确传 `--issue text`、`--issue brand`、`--issue tag`、`--issue external`。可重复。再写清要移除和保留的位置。这样会直接对原片做一次编辑。图标归属不清或实物被遮挡，标 `--issue uncertain-mark` 或 `--issue occluded` 先核对。只有用户明确要保留原字原标才用 `--standard preserve`。
 
-以下为有品牌符号和吊牌的杯子示例。命令中的 `$FILE` 是本次原片，`$CODE` 是刚才预演返回的 `expect`，`$CAP_CNY` 为已确认的人民币上限，不能把密钥放进这些参数。
+图已在当前对话中看清时，不要重复检查环境或先报价。两条命令之间必须目检。
 
 ```sh
-"$PY" -B scripts/ecommerce.py quote --input "$FILE" --out "$WORK/cup" --model flash \
+"$PY" -B scripts/ecommerce.py 美化 --direct --input "$FILE" --out "$WORK/cup" \
   --subject "一只带盖杯" --count 1 --issue brand --issue tag \
   --remove "杯底商标、纸吊牌和专用挂绳、桌面" --keep "盖子、把手、磨砂质感与浮雕花纹"
 ```
 
-从 `requested`、`unique_images`、`local`、`reused`、`skipped`、`price_breakdown` 与 `estimate.total_cny` 读取范围和金额。`images_to_send` 为预计提交的参考图总次数，`to_generate` 才是新增请求数，重复项已包含在复用项中。报价当下的支出为零。无密钥时只能估价，先处理本机配置再报价。已有待核请求看[查账和恢复](generation.md)。仅当用户同意本次具体范围和报价后执行下一条。
+打开 `results.comparison`、`results.first.max_white`。如果指定了 `--zones` 或发现真实疑点，按[验收说明](quality.md)逐处放大。核对通过后再运行。
 
 ```sh
-"$PY" -B scripts/ecommerce.py cutout --input "$FILE" --out "$WORK/cup" --model flash \
-  --subject "一只带盖杯" --count 1 --issue brand --issue tag \
-  --remove "杯底商标、纸吊牌和专用挂绳、桌面" --keep "盖子、把手、磨砂质感与浮雕花纹" \
-  --confirmed --expect "$CODE" --max-cost-cny "$CAP_CNY"
+"$PY" -B scripts/ecommerce.py audit --out "$WORK/cup" --reviewed
 ```
 
-- 不加授权参数的 `cutout` 遇到新收费只返回报价并暂停。若无新增请求，可直接用 `cutout` 复用。不自动重试。预演码有效一小时，仅可使用一次。已报过的清单变动后需重新预演，不能将旧同意移到新清单。
-- 未指定模型时，报价、执行和精修均默认 Seedream 5.0 Flash。仅用户明确指定 5.5 时，报价和执行同时改成 `--model 5.5`。用户明确要求同条件对照时，用 `--compare` 替代 `--model flash`。返回 `comparison.png` 及 `5.5`、`flash` 两个独立目录，分别复核后择一交付。不得将两个候选混在同一批成品里。
-- `--size 1600x1600` 指生成尺寸，`--sizes 1088,1600` 指本地交付尺寸。`--transparent` 要求真实透明度，`--white-only` 只要白底。原始普通照片要透明图时先说明 Flash 限制。用户选定 5.5 后单独报价。`--count 2` 是件数提示。
-- 同类整批的报价与执行都换成 `--folder "$ORIG" --recursive --inventory "$INVENTORY"`。`$INVENTORY` 是初始 `inspect` 返回的清单文件。只处理部分时用明确的 `--input` 列表或分组清单。需求各异用[逐图计划](generation.md)。最后按最初整批清单合并。`--workers` 范围 1–4，默认 2。
-- `cutout` 已包含排版。部分成功后保留原计划和输出，先查账，再按原参数重新预演。已有成功且校验一致的图可复用。别因换尺寸或重做对照页重新调用收费服务。
+- `--direct` 只用于明确的处理指令。内部计算去重后的实际新增数、金额和可用回执，按本次计划执行，不自动重试。可传 `--max-cost-cny` 限制总额。若用户限制总预算，整个任务累计使用同一个额度。只允许免费时用 `local`。授权范围不清只问缺少的信息。若收到 `needs_key`，走本机隐藏输入框。
+- **明确要报价**时，把 `美化 --direct` 改为 `quote`，移除执行参数。看 `requested`、`unique_images`、`local`、`reused`、`skipped`、`price_breakdown` 和 `estimate.total_cny`。`to_generate` 是去重后的新增请求数，`images_to_send` 含参考图。只问价不提交。接受本次报价再换 `cutout --confirmed --expect "$CODE" --max-cost-cny "$CAP_CNY"`，其余参数不变。预演码一小时有效，只能用一次。参数或原片变化后不得沿用旧确认。纯复用无需确认码。
+- 为兼容旧脚本，裸 `cutout` 无执行参数时仍不产生新费用。不要把这个兼容入口当成日常工作流。用户已经要求先询价时，不用 `--direct` 代替报价确认。后台成本字段留作核账，平时直接交图。
+- 未指定模型默认 Flash。明确指定才用 `--model 5.5`。明确要求同条件对比才用 `--compare`，同图同提示词两款各一次。返回 `comparison.png` 和两套独立目录，只交选中版本。
+- `--size 1600x1600` 为生成尺寸，`--sizes 1088,1600` 为本地导出尺寸。`--transparent` 要求真实透明稿，`--white-only` 只要白底。普通原片生成透明图需明确选择 5.5。件数提示 `--count 2`。
+- 一次 `--input` 可选多张。整批用 `--folder "$ORIG" --recursive --inventory "$INVENTORY"`，`$INVENTORY` 为 `inspect` 生成的初始清单。选定原片、差异化要求用[逐图计划](generation.md)。`--workers` 可取 1–4，默认 4。按账号限制下调。一次批量调用，不要为每张图单独启动生成进程。
+- `cutout` 已包含收尾。若仅需换尺寸或完善排版，先用原稿或私有回执，不能因预筛提示重新生成。`timing_s.total` 是进程内处理时长，`generation` 是请求执行（含读写及复用）耗时，`export` 为本地收尾时长，单位秒。宿主思考、启动和查看文件的时间另计。
 
 ## 合并和交付
 

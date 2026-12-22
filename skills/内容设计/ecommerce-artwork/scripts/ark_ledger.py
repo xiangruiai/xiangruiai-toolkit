@@ -199,4 +199,4 @@ class Ledger:
             if result.rowcount != 1:
                 raise ArkError("未找到此待核记录，或它已经处理。")
         return {"ok": True, "id": item_id, "outcome": outcome, "requests": 0,
-                "note": "仅登记核对结果，不发请求。重新生成须重新预演并确认。"}
+                "note": "仅登记核对结果，不发请求。核清账单后仅按新的明确处理指令继续。"}

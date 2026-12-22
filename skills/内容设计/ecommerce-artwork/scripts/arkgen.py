@@ -6,9 +6,9 @@
   python3 -B scripts/arkgen.py generate --input orig.jpg --out gen.png --subject "a pair of slippers" --dry-run
   python3 -B scripts/arkgen.py generate --plan plan.jsonl --meta gen/meta.jsonl --skip-existing --dry-run
 
-先按实际参数预演，将上传内容、张数、单价和总额交给用户确认。收费执行时将
---dry-run 换成 --confirmed --expect <本次码> --max-cost-cny <已确认上限>。
-命令不会验证用户是否在对话中确认。超时或回执异常先用 pending 查账，禁止盲目重发。
+明确要求处理用 --direct，仅处理指定原片，按去重后的本次计划执行。可传预算上限。
+明确询价用 --dry-run。接受报价后用 --confirmed --expect <本次码> --max-cost-cny <已确认上限>。
+超时或回执异常先用 pending 查账，禁止盲目重发。
 """
 
 import argparse
@@ -553,20 +553,23 @@ def _name(path):
     return unicodedata.normalize("NFC", str(path)).casefold()
 
 
-def _target(path):
+def _target(path, *, read_only=False):
     # Resolve parent aliases while retaining the final component for the symlink check.
     if not path.name or path.name in (".", "..") or path.is_symlink():
         raise ArkError(f"目标不能是目录或符号链接：{path}")
     path = path.parent.resolve() / path.name
     if path.exists():
         info = path.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        # A host may hard-link a preview. Existing images can only be
+        # reused after matching the private receipt. Writes retain the
+        # single-link check, including the final check before replacement.
+        if not stat.S_ISREG(info.st_mode) or (info.st_nlink != 1 and not read_only):
             raise ArkError(f"目标必须是独立普通文件：{path}")
     return path
 
 
-def _snapshot(path):
-    if _target(path) != path:
+def _snapshot(path, *, read_only=False):
+    if _target(path, read_only=read_only) != path:
         raise ArkError("目标路径发生变化。")
     if not path.exists():
         return None
@@ -730,7 +733,7 @@ def _make_job(no, row, args, base, protected, by_path, decoded):
     if opts.background == "transparent" and opts.output_format != "png":
         raise ArkError("background=transparent 时必须 output_format=png。")
     if opts.background == "auto" and opts.model != SEEDREAM_55:
-        raise ArkError("Flash 不支持自动背景。如需使用 5.5，请先明确选择并重新报价。")
+        raise ArkError("Flash 不支持自动背景。如需使用 5.5，请先明确选择。")
     paths = [_at(base, x) for x in values]
     refs = [_reference(p, by_path, decoded) for p in paths]
     if opts.view == "flat-lay":
@@ -739,7 +742,7 @@ def _make_job(no, row, args, base, protected, by_path, decoded):
     if opts.background == "transparent" and opts.model == FLASH_MODEL:
         if len(refs) != 1 or refs[0]["background"] != "transparent":
             raise ArkError("Seedream 5.0 Flash 透明输出需要一张确含透明或半透明像素的参考图。"
-                           "普通照片可先做白底。如需换用 5.5 做透明底，请先明确选择并重新报价。")
+                           "普通照片可先做白底。如需换用 5.5 做透明底，请先明确选择。")
     prompt, source = _prompt(opts, base, protected)
     ext = ".png" if opts.output_format == "png" else ".jpg"
     if row.get("out"):
@@ -754,9 +757,9 @@ def _make_job(no, row, args, base, protected, by_path, decoded):
         dest = dest.with_name(dest.name + ext)
     if dest.suffix.lower() not in ((".png",) if ext == ".png" else (".jpg", ".jpeg")):
         raise ArkError("输出扩展名与 --output-format 不一致。")
-    targets = [_target(dest)]
+    targets = [_target(dest, read_only=args.skip_existing)]
     if args.flatten_white:
-        targets.append(_target(dest.with_name(dest.stem + "_white.png")))
+        targets.append(_target(dest.with_name(dest.stem + "_white.png"), read_only=args.skip_existing))
     action = fingerprint([ENDPOINT, opts.model, opts.size, opts.background, opts.output_format, opts.standard,
                           False, prompt, [(r["sha256"], r["upload_sha256"]) for r in refs]])
     return Job(no, refs, targets, opts, prompt, source, est, action)
@@ -795,7 +798,7 @@ def _cache(job, ledger, local=False, excluded=None):
             src = Path(entry["path"])
             if (not receipt["ok"] or receipt["input_sha256"] != [r["sha256"] for r in job.refs]
                     or receipt["prompt_sha256"] != digest(job.prompt.encode())
-                    or not src.is_absolute() or _target(src) != src):
+                    or not src.is_absolute() or _target(src, read_only=True) != src):
                 continue
             if local and (src != job.output or receipt["request"] != job.request()):
                 continue
@@ -824,7 +827,7 @@ def _cache(job, ledger, local=False, excluded=None):
     return None
 
 
-def _plan(args, ledger, readonly=False):
+def _plan(args, ledger, readonly=False, selection=None):
     if args.skip_existing and args.overwrite:
         raise ArkError("--skip-existing 与 --overwrite 不能同时使用。")
     if bool(args.plan) == bool(args.input):
@@ -847,6 +850,8 @@ def _plan(args, ledger, readonly=False):
         protected.add(path.resolve())
         raw = path.read_bytes()
         plan_digest = digest(raw)
+        if selection is not None and plan_digest != selection[0]:
+            raise ArkError("任务计划在选图后发生变化，未提交。")
         rows = load_plan_rows(path, raw)
     else:
         if not args.bundle and len(args.input) > 1 and not args.out_dir:
@@ -874,6 +879,8 @@ def _plan(args, ledger, readonly=False):
             raise ArkError(f"第 {no} 项，{exc}") from exc
     if not jobs:
         raise ArkError("计划中没有可执行任务。")
+    if selection is not None and [[r["sha256"] for r in j.refs] for j in jobs] != selection[1]:
+        raise ArkError("原片或参考图在选图后发生变化，未提交。")
     meta = _target(Path(args.meta).expanduser()) if args.meta else None
     protected.update(by_path)
     _validate_paths(jobs, meta, protected, readonly)
@@ -889,7 +896,7 @@ def _plan(args, ledger, readonly=False):
             (occupied[_name(p)] for p in job.targets if _name(p) in occupied), None)
         if conflict:
             raise ArkError(f"第 {job.row} 项有待核提交 {conflict}，请先用 pending 查看并核实账单。")
-        job.before = [_snapshot(p) for p in job.targets]
+        job.before = [_snapshot(p, read_only=args.skip_existing) for p in job.targets]
         if any(job.before):
             if args.skip_existing:
                 if all(job.before):
@@ -918,8 +925,8 @@ def _plan(args, ledger, readonly=False):
             if job.cached:
                 job.mode = "reuse"
                 continue
-            if job.action in billed:
-                raise ArkError("此项已核实收费但无可复用结果。确需重做请用 --allow-repeat 重新预演并确认。")
+            if job.action in billed or (args.direct and next(ledger.candidates(job.action), None) is not None):
+                raise ArkError("此项已有成功或扣费记录，但没有可校验的成品。先恢复原文件，明确要求再次付费才可使用 --allow-repeat。")
         if job.action in previous:
             job.mode = "duplicate"
             job.duplicate = previous[job.action]
@@ -928,7 +935,7 @@ def _plan(args, ledger, readonly=False):
     binding = fingerprint({"version": 2, "jobs": [j.binding() for j in jobs], "skip": skipped,
                            "plan_sha256": plan_digest, "meta_sha256": meta_digest,
                            "options": {k: v for k, v in vars(args).items() if k not in {
-                               "dry_run", "confirmed", "expect", "verbose", "max_cost_cny"}}})
+                               "dry_run", "confirmed", "expect", "verbose", "max_cost_cny", "direct"}}})
     return jobs, skipped, meta, meta_digest, binding
 
 
@@ -936,8 +943,8 @@ def verified_outputs(argv):
     """Return ordered, fully verified results. Never issue a quote, post or write."""
     try:
         args = build_parser().parse_args(["generate", *argv])
-        if args.confirmed or args.expect is not None or args.overwrite or args.allow_repeat:
-            raise ArkError("只读核验不接受 --confirmed、--expect、--overwrite 或 --allow-repeat。")
+        if args.direct or args.confirmed or args.expect is not None or args.overwrite or args.allow_repeat:
+            raise ArkError("只读核验不接受执行、覆盖或重复生成参数。")
         args.dry_run = args.skip_existing = True
         with open_ledger(readonly=True) as ledger:
             jobs, _, _, _, _ = _plan(args, ledger, readonly=True)
@@ -1166,7 +1173,7 @@ def _execute(args, jobs, skipped, meta, meta_digest, ledger, key, key_source, ca
         "reused": len(reused), "skipped": len(skipped), "images_count": len(success),
         "cost_estimate_cny": None if pending else known, "known_cost_estimate_cny": known,
         "pre_estimate_cny": float(total), "max_cost_cny": float(cap) if cap is not None else None,
-        "elapsed_s": round(time.monotonic() - started, 2),
+        "elapsed_s": round(time.monotonic() - started, 3),
         "key_source": "file" if key_source and key_source.startswith("file:") else key_source,
         "prompt_source": jobs[0].prompt_source, "errors": errors[:MAX_ERROR_ROWS],
         "errors_total": len(errors),
@@ -1184,18 +1191,21 @@ def _execute(args, jobs, skipped, meta, meta_digest, ledger, key, key_source, ca
     return result
 
 
-def cmd_generate(args):
+def cmd_generate(args, *, selection=None):
     cap = _cap(args.max_cost_cny)
+    if args.direct and (args.dry_run or args.confirmed or args.expect is not None or
+                        args.overwrite or args.retries or args.allow_repeat):
+        raise ArkError("直接处理不能混用询价、确认码、重试、重复付费或覆盖参数。")
     if args.dry_run and (args.expect is not None or args.confirmed):
         raise ArkError("--dry-run 不接受执行确认参数。")
     with open_ledger() as ledger:
-        jobs, skipped, meta, meta_digest, binding = _plan(args, ledger)
+        jobs, skipped, meta, meta_digest, binding = _plan(args, ledger, selection=selection)
         total = sum((Decimal(str(j.estimate["total_cny"])) for j in jobs if j.mode == "request"),
                     Decimal("0"))
         key, key_source = resolve_key() if total else (None, None)
         if key and len(key) >= 8 and any(key in j.prompt for j in jobs):
             raise ArkError("提示词包含方舟凭据，未显示、保存或提交。")
-        bound = fingerprint([binding, key, str(total)]) if key else None
+        bound = fingerprint([binding, key, str(total)]) if key and not args.direct else None
         cap_text = str(cap.normalize()) if cap is not None else None
         if args.dry_run:
             code = ledger.issue(bound, cap_text) if key and (cap is None or total <= cap) else None
@@ -1204,10 +1214,19 @@ def cmd_generate(args):
             raise ArkError(f"预估费用 {total:.2f} 元超过上限 --max-cost-cny {cap} 元。")
         if total:
             if not key:
+                if args.direct:
+                    return {"ok": False, "status": "needs_key", "network": False, "images_sent": 0,
+                            "requests": 0, "new_cost_cny": "0.00",
+                            "next": "请通过 setup --prompt-key 在本机隐藏输入框配置火山方舟 API Key。"}
                 raise ArkError("未配置火山方舟 ARK_API_KEY，无法提交。")
-            if not args.confirmed or not args.expect or cap is None:
-                raise ArkError("先 --dry-run 报价，用户确认后必须同时传 --confirmed --expect 和 --max-cost-cny。")
-            ledger.consume(args.expect, bound, cap_text)
+            if args.direct:
+                # The exact in-memory job list has passed the optional budget
+                # check above. Never issue/replay a ticket or re-plan it.
+                cap = total
+            else:
+                if not args.confirmed or not args.expect or cap is None:
+                    raise ArkError("明确处理用 --direct。接受预演报价用 --confirmed --expect 和 --max-cost-cny。")
+                ledger.consume(args.expect, bound, cap_text)
         elif args.expect is not None or args.confirmed:
             raise ArkError("本批无需提交，不能使用旧确认码。请核对最新预演。")
         return _execute(args, jobs, skipped, meta, meta_digest, ledger, key, key_source, cap, total)
@@ -1221,7 +1240,7 @@ def cmd_estimate(args):
     if args.batches < 1:
         raise ArkError("--batches 须为正整数。")
     out["per_batch"] = {"requests": args.batches, "total_cny": round(out["total_cny"] * args.batches, 2)}
-    out["quote_rule"] = "用 generate --dry-run 核对实际去重报价，获得用户确认后再发出收费请求。"
+    out["quote_rule"] = "仅估价，不上传。按清单询价用 generate --dry-run。明确要求处理用 --direct。"
     return out
 
 
@@ -1291,9 +1310,10 @@ def build_parser():
     g.add_argument("--skip-existing", dest="skip_existing", action="store_true",
                    help="核验输出、附图、原图和私有回执一致后跳过，与 --overwrite 互斥")
     g.add_argument("--max-cost-cny", help="收费执行的明确人民币上限，必须为正数")
+    g.add_argument("--direct", action="store_true", help="按本次明确处理指令直接执行，可能上传并收费，不用于询价")
     g.add_argument("--confirmed", action="store_true", help="用户已确认本次上传内容和报价")
     g.add_argument("--expect", help="本次 --dry-run 生成的一次性确认码")
-    g.add_argument("--allow-repeat", action="store_true", help="忽略跨批复用，仍须报价授权，同批去重且待核项不可重发")
+    g.add_argument("--allow-repeat", action="store_true", help="明确接受重复付费后使用，直接处理禁用，同批去重且待核项不可重发")
     g.add_argument("--meta", help="逐项追加专用 JSONL 回执，不从外部清单直接信任旧结果")
     g.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的输出文件")
     g.add_argument("--verbose", action="store_true", help="打印全部请求与完整 records（大batch 默认只给摘要与抽样）")

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import threading
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -85,7 +86,168 @@ class Workflow(unittest.TestCase):
         doc["data"][0].update(b64_json=base64.b64encode(blob).decode(), background=body["background"])
         return FakeHTTPResponse(json.dumps(doc).encode())
 
-    def test_beautify_shortcuts_quote_then_submit_one_flash_edit_only_when_confirmed(self):
+    def test_direct_detects_file_and_plan_changes_before_post(self):
+        original = self.image("a.png", background="tan")
+        changed = self.image("b.png", background="gray")
+        before = original.read_bytes()
+        start = workflow.delivery.start
+        for target in ("source", "plan"):
+            original.write_bytes(before)
+
+            def swap(folder):
+                start(folder)
+                if target == "source":
+                    original.write_bytes(changed.read_bytes())
+                else:
+                    for plan in recognize.home_ok().glob("requests/*/plan.jsonl"):
+                        plan.write_bytes(plan.read_bytes().replace(b'"model":', b'"other":0, "model":'))
+
+            with patch.object(workflow.delivery, "start", side_effect=swap), \
+                    patch.object(arkgen.urllib.request, "urlopen") as post:
+                r = self.cli("美化", "--input", original, "--direct", "--out", self.root / target, expected=2)
+                self.assertIn("变化", r["error"])
+                self.assertFalse((self.root / target).exists())
+                post.assert_not_called()
+
+    def test_direct_concurrent_jobs_keep_visual_review_and_exact_positions(self):
+        files = [self.image(f"{i}.png", background=(71 + 5*i, 60, 50)) for i in range(4)]
+        gate = threading.Barrier(4, timeout=15)
+
+        def respond(req, timeout=None):
+            gate.wait()
+            body = json.loads(req.data)
+            raw = base64.b64decode(body["image"].split(",", 1)[1])
+            color = Image.open(io.BytesIO(raw)).getpixel((0, 0))
+            blob = pictures.image_bytes(synthetic(color=color, background="white", width=1600))
+            doc = successful_doc(model=body["model"])
+            doc["data"][0].update(b64_json=base64.b64encode(blob).decode(), background="opaque")
+            return FakeHTTPResponse(json.dumps(doc).encode())
+
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=respond) as post:
+            r = self.cli("cutout", "--direct", "--input", *files, "--out", self.out,
+                         "--sizes", 256, "--max-cost-cny", ".48")
+            self.assertEqual((post.call_count, r["requests"], r["new_cost_cny"]), (4, 4, .48))
+            self.assertFalse(r["delivery_ready"])
+        self.assertEqual({f.name for f in files}, {s.name for s in (self.out / "white" / "256").iterdir()})
+        self.assertTrue(self.cli("audit", "--out", self.out, "--reviewed")["delivery_ready"])
+
+    def test_direct_uses_clean_local_files_and_keeps_untrusted_marks_for_detail(self):
+        raw = self.image("white.png", background="white")
+        with patch.dict(os.environ, {"ARK_API_KEY": ""}), patch.object(arkgen, "cmd_generate") as gen:
+            r = self.cli("美化", "--direct", "--input", raw, "--out", self.out, "--sizes", 256)
+            self.assertFalse(r["network"])
+            self.assertEqual(float(r["new_cost_cny"]), 0)
+            gen.assert_not_called()
+        hint = {"available": True, "regions": [{"kind": "text", "box": [5, 8, 50, 40]}]}
+        with patch.object(recognize, "vision_binary", return_value="stub"), \
+                patch.object(recognize, "classify", return_value=hint):
+            check = self.cli("audit", "--out", self.out, "--marks", "--reviewed", expected=2)
+            self.assertFalse(check["delivery_ready"])
+            self.assertEqual(check["detail_needed"], [1])
+
+    def test_direct_scarf_one_call_then_full_size_review_and_local_reuse(self):
+        raw = self.image("围巾格纹.png", background="tan")
+        args = ["--input", raw, "--issue", "tag", "--fringe", "multicolour fringe",
+                "--keep", "原片无字缝标和黑色流苏", "--sizes", 256]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post, \
+                patch.object(arkgen, "_quote", side_effect=AssertionError("unnecessary estimate round trip")):
+            done = self.cli("美化", "--direct", *args, "--out", self.out)
+            self.assertEqual(done["status"], "ready_for_review")
+            self.assertFalse(done["delivery_ready"])
+            self.assertEqual((done["requests"], done["new_cost_cny"]), (1, .12))
+            self.assertNotIn("expect", done)
+            self.assertNotIn("price_breakdown", done)
+            self.assertGreaterEqual(done["timing_s"]["total"], done["timing_s"]["generation"])
+            self.assertGreaterEqual(done["timing_s"]["export"], 0)
+            self.assertTrue(Path(done["results"]["comparison"]).is_file())
+            self.assertEqual(done["results"]["detail_required"], 0)
+            item = json.loads(Path(done["results"]["manifest"]).read_bytes())["items"][0]
+            self.assertEqual(item["keep"], "原片无字缝标和黑色流苏")
+            self.assertNotIn("compare_to_original", item["reasons"])
+            self.assertFalse(self.cli("audit", "--out", self.out)["delivery_ready"])
+            self.assertTrue(self.cli("audit", "--out", self.out, "--reviewed")["delivery_ready"])
+            master = next(recognize.home_ok().glob("requests/*/generated/*.png"))
+            alias = self.root / "preview.png"
+            os.link(master, alias)
+            saved = master.read_bytes()
+            again = self.cli("美美化", "--direct", *args, "--out", self.root / "again")
+            self.assertEqual((again["reused"], again["requests"], again["new_cost_cny"]), (1, 0, 0))
+            self.assertEqual(alias.read_bytes(), saved)
+            post.assert_called_once()
+            for cached in recognize.home_ok().glob("requests/*/generated/*.png"):
+                cached.write_bytes(b"broken")
+            self.cli("抠图", "--direct", *args, "--out", self.root / "broken", expected=2)
+            post.assert_called_once()
+
+    def test_direct_partial_failure_has_no_blind_retry_or_recharge(self):
+        src = self.image(background="gray")
+        args = ["美化", "--direct", "--input", src, "--out", self.out]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=TimeoutError) as post:
+            r = self.cli(*args, expected=2)
+            self.assertEqual(r["pending"], 1)
+            self.assertIsNone(r["new_cost_cny"])
+            self.assertFalse(r["delivery_ready"])
+            self.cli(*args, expected=2)
+            post.assert_called_once()
+
+    def test_direct_respects_budget_scope_and_never_upgrades_quote(self):
+        src = self.image(background="tan")
+        args = ["--input", src, "--out", self.out, "--sizes", 256]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
+            q = self.cli("quote", *args)
+            self.assertTrue(q["confirmation_required"])
+            self.assertEqual(q["estimated_cost_cny"], .12)
+            for extra in (["--expect", q["expect"]], ["--max-cost-cny", ".11"], ["--max-cost-cny", "0"],
+                          ["--compare", "--max-cost-cny", ".12"], ["--issue", "occluded"],
+                          ["--issue", "uncertain-mark"], ["--view", "flat-lay"]):
+                self.cli("美化", "--direct", *args, *extra, expected=2)
+            with self.assertRaises(SystemExit):
+                self.cmd("quote", "--direct", *args)
+            with patch.dict(os.environ, {"ARK_API_KEY": ""}):
+                no = self.cli("美化", "--direct", *args, expected=2)
+                self.assertEqual(no["status"], "needs_key")
+                self.assertFalse(no["network"])
+                self.assertNotIn("expect", no)
+            post.assert_not_called()
+            self.assertFalse(self.out.exists())
+
+    def test_direct_batch_deduplicates_before_cap_and_checks_requested_regions(self):
+        src = self.image("一.png", background="gray")
+        duplicate = self.image("二.png", background="gray")
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
+            done = self.cli("抠图", "--direct", "--input", src, duplicate, "--out", self.out,
+                            "--max-cost-cny", ".12", "--zones", "left,bottom", "--sizes", 256)
+            post.assert_called_once()
+        self.assertEqual((done["requested"], done["generated"], done["reused"]), (2, 1, 1))
+        self.assertEqual(done["new_cost_cny"], .12)
+        args = ["audit", "--out", self.out, "--reviewed"]
+        self.assertFalse(self.cli(*args, expected=2)["delivery_ready"])
+        for box, missing in (("3,100,30,30", 2), ("95,190,40,40", 0)):
+            self.cli("detail", "--out", self.out, "--id", 1, "--source-box", box, "--box", box)
+            audit = self.cli(*args, expected=2 if missing else 0)
+            self.assertEqual(audit["unchecked_zone_count"], missing)
+            self.assertEqual(audit["delivery_ready"], not missing)
+
+    def test_direct_refine_readonly_receipts_with_links_and_cost_guards(self):
+        raw = self.image(background="tan")
+        output = self.root / "render.png"
+        args = ["--input", raw, "--subject", "scarf", "--out", output]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
+            for more in (["--dry-run"], ["--confirmed"], ["--expect", "old"], ["--retries", "1"],
+                         ["--overwrite"], ["--max-cost-cny", ".11"]):
+                self.cli("refine", "--direct", *args, *more, expected=2)
+            post.assert_not_called()
+            self.assertFalse(output.exists())
+            result = self.cli("refine", "--direct", *args)
+            self.assertEqual(result["cost_estimate_cny"], .12)
+            os.link(output, self.root / "view.png")
+            self.assertEqual(arkgen.verified_outputs(list(map(str, args)))[0]["sha256"], pictures.sha(output.read_bytes()))
+            self.cli("refine", *args, "--overwrite", "--dry-run", expected=2)
+            self.cli("refine", *args, "--skip-existing", "--direct")
+            self.assertRaises(arkgen.ArkError, arkgen.verified_outputs, ["--direct", *map(str, args)])
+            post.assert_called_once()
+
+    def test_legacy_shortcuts_quote_then_submit_one_flash_edit_only_when_confirmed(self):
         src = self.image("格纹衬衫.png", background="white")
         args = ["--input", src, "--issue", "overlay", "--issue", "packaging", "--issue", "tag",
                 "--zones", "bottom-left,top-right,center", "--out", self.out, "--sizes", 256]

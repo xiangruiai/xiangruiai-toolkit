@@ -71,6 +71,44 @@ class FinalFiles(unittest.TestCase):
         self.assertEqual(result["auto_verdict"], "warn")
         self.assertTrue(result["white"]["background_ffffff"])
 
+    def test_smooth_faint_outer_shading_keeps_textile_and_intersecting_dark_fringe(self):
+        # A soft studio gradient next to a dark item, with a pale sewn tab.
+        n = 640
+        rng = np.random.default_rng(13)
+        noise = rng.integers(-1, 2, (n, n, 1))
+        array = np.repeat(253 + noise, 3, axis=2).astype(np.uint8)
+        array[60:495, 145:490] = [104, 97, 70]
+        array[225:259, 101:145] = [231, 220, 199]
+        for x in range(151, 470, 23):
+            array[490:585, x:x + 7] = 39
+        y = np.arange(60, 495)
+        for x in range(82):
+            # Fade in both axes. A sudden transition at either end could
+            # equally indicate the edge of a light-coloured accessory.
+            fade = np.minimum(5, x // 9 + np.maximum(0, np.abs(y - 270) - 110) // 12)
+            array[60:495, 490 + x] = 248 + fade[:, None] + noise[60:495, 490 + x]
+            array[515 + x // 2, 152 + x:158 + x] = 28
+        original = array.copy()
+        (normal, support), reason = fin._generated_canvas(array)
+        self.assertEqual(reason, "studio_white_normalized")
+        self.assertTrue((normal[:, 490:] == 255).all())
+        np.testing.assert_array_equal(normal[225:259, 101:145], original[225:259, 101:145])
+        np.testing.assert_array_equal(normal[original[:, :, 0] < 100], original[original[:, :, 0] < 100])
+        self.assertEqual(fin.bbox(support), [101, 60, 490, 585])
+        np.testing.assert_array_equal(array, original)
+
+    def test_pale_piece_with_an_edge_or_inside_product_still_requires_review(self):
+        rng = np.random.default_rng(818)
+        n = 640
+        noise = rng.integers(-1, 2, (n, n, 1))
+        for x in (195, 472, 554):
+            a = np.repeat(253 + noise, 3, axis=2).astype(np.uint8)
+            a[60:575, 109:472] = 70
+            a[150:340, x:x + 34] = 248 + noise[150:340, x:x + 34]
+            (actual, _), reason = fin._generated_canvas(a)
+            self.assertEqual(reason, "ambiguous_pale_foreground", x)
+            np.testing.assert_array_equal(actual, a)
+
     def test_dim_or_colored_generated_backdrop_cannot_be_recropped_to_pass(self):
         for j, shade in enumerate(((215, 215, 215), (244, 255, 255), (245, 250, 253))):
             a = np.full((256, 256, 3), shade, dtype=np.uint8)

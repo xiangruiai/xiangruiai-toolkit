@@ -20,6 +20,19 @@ from pictures import atomic, canon, digest, image_bytes, on_white, opened, save_
 DETAIL_ROUTES = {"refine", "external"}
 
 
+def _needs_detail(item):
+    # Original manifests and third-party candidates retain the zoom check.
+    return bool(item.get("zones")) or (item["kind"] in DETAIL_ROUTES and
+                                       not (item["kind"] == "refine" and item.get("full_review") is True))
+
+
+def review_next(detail_required):
+    step = ("先用 detail 核对所列区域，再目检。" if detail_required else
+            "直接对照原图和最大白底图，清楚的部位不用重复放大。")
+    return (step + "按原片连接位置区分无字缝标与外挂纸卡、深色流苏与吊牌绳。"
+            "颜色或矩形外观不足以拒收。通过后一次 audit --reviewed 即可交付。")
+
+
 def labels(rows):
     return _labels(rows, originals=False)
 
@@ -99,8 +112,6 @@ def _prepare(row, folder, expected_count):
         big = areas[areas > max(4, mask.sum() * min(.09, .4 / expected_count))]
         if len(big) != expected_count:
             reasons.append(f"check_quantity:expected={expected_count},regions={len(big)}")
-    if row.get("kind") in DETAIL_ROUTES:
-        reasons.append("compare_to_original")
     if has_alpha:
         master = folder / "original-alpha.png"
         atomic(master, image_bytes(im))
@@ -173,6 +184,25 @@ def _proof_pages(out, items, rows):
     # Keep visual comparisons separate from the images a customer receives.
     directory = out / "review"
     directory.mkdir(exist_ok=True)
+    if len(items) == 1 and items[0].get("full_review") and items[0]["verdict"] != "fail":
+        # A single source/white pair can be inspected in one view. The full
+        # PNG remains authoritative, and transparent runs keep the third panel.
+        files = items[0]["files"]
+        if not any(f["path"].startswith("alpha/") for f in files):
+            white = max((f for f in files if f["path"].startswith("white/") and f["format"] == "PNG"),
+                        key=lambda f: f["width"])
+            panels = []
+            for img_path in (rows[0]["path"], out / white["path"]):
+                frame, _, _ = opened(secure_bytes(img_path), Path(img_path).suffix)
+                pane = on_white(frame)
+                pane.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+                panels.append(pane)
+            h = max(p.height for p in panels)
+            sheet = Image.new("RGB", (sum(p.width for p in panels) + 12, h), "#eef1f3")
+            for pane, x in zip(panels, [0, panels[0].width + 12]):
+                sheet.paste(pane, (x, (h - pane.height) // 2))
+            atomic(directory / "compare-0001.jpg", image_bytes(sheet, "JPEG", quality=94))
+            return directory
     for offset in range(0, len(items), 8):
         page = Image.new("RGB", (1368, 4 * 245), "#edf0f1")
         for local, item in enumerate(items[offset:offset + 8]):
@@ -227,6 +257,7 @@ def build(out, rows, work, *, sizes, jpg=False, originals=False, white_only=Fals
         entry = {"id": i, "source": row["name"], "source_sha256": row["sha256"],
                  "kind": row["kind"], "standard": row["standard"], "count": count, "keep": keep,
                  "model": row.get("model"), "prompt_sha256": row.get("prompt_sha256"),
+                 "full_review": row.get("full_review", False),
                  "master_sha256": row.get("master_sha256"),
                  "declared_issues": row.get("declared_issues", []),
                  "view": row.get("view", "original"), "zones": row.get("zones", []),
@@ -302,10 +333,14 @@ def seal(out, work, items, private_rows, sizes, jpg, originals, source_scope):
         match = next((f for f in first.get("files", []) if f["path"].startswith(prefix)), None)
         if match:
             first_paths[key] = str(out / match["path"])
+    whites = [f for f in first.get("files", []) if f["path"].startswith("white/") and f["format"] == "PNG"]
+    if whites:
+        first_paths["max_white"] = str(out / max(whites, key=lambda f: f["width"])["path"])
     return {"out": str(out), "counts": counts, "total": len(items), "first": first_paths,
+            "comparison": str(review / "compare-0001.jpg"),
             "proofs": str(review), "manifest": str(out / "manifest.json"), "checklist": str(out / "checklist.csv"),
             "issues": str(out / "issues.csv"), "manual_review_required": True,
-            "detail_required": sum(x["kind"] in DETAIL_ROUTES for x in items),
+            "detail_required": sum(_needs_detail(x) for x in items),
             "complete": not counts["fail"], "delivery_ready": False}
 
 
@@ -403,7 +438,7 @@ def audit(out, work, reviewed=False, pack=None, include_originals=False, marks=F
             missing_details.append(item["id"])
         elif details[key] and not bad_details[key]:
             detailed_items.add(item["id"])
-        elif item["kind"] in DETAIL_ROUTES:
+        elif _needs_detail(item):
             missing_details.append(item["id"])
         for record in item["files"]:
             try:
@@ -458,8 +493,8 @@ def audit(out, work, reviewed=False, pack=None, include_originals=False, marks=F
     if hints is not None:
         result["marks"] = hints
     if not ready:
-        result["next"] = ("先用 detail 保存精修或疑点的前后放大对照，再逐图目检。" if missing_details else
-                          "文件须全部齐套并完成目检才能打包。未生成压缩包。")
+        result["next"] = (review_next(missing_details) if complete else
+                          "先核实缺失、变化或预筛失败的文件，未生成压缩包。")
     if ready:
         if pack:
             dest = pack.expanduser()
@@ -626,7 +661,8 @@ def detail(args, work):
     return {"status": "ready_for_review", "comparison": str(path), "zoom": args.zoom,
             "registered_regions": len(regions), "unchecked_zones": review_regions.outstanding(item, regions),
             "order": ["source", "white"], "delivery_ready": False,
-            "network": False, "new_cost_cny": "0.00", "next": "左原图，右成品。逐处核实改动和应保留细节。"}
+            "network": False, "new_cost_cny": "0.00",
+            "next": "左原图，右成品。核实实物连接位置。流苏交叉、黑色绳头或无字布标本身不构成吊牌残留。"}
 
 
 def combined(out, rows, work, selections, sizes, jpg, originals, source_scope):
