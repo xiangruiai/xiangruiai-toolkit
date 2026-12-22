@@ -59,7 +59,7 @@ class SkillManifest(unittest.TestCase):
         p = run_cli(SCRIPTS / "ecommerce.py", "setup", "--skip-key-check")
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
-        self.assertEqual(data["skill_version"], "4.4.0")
+        self.assertEqual(data["skill_version"], "4.5.0")
         self.assertEqual(data["default_standard"], "clean")
         self.assertEqual(set(data["routes"]), {"local", "cutout", "refine"})
         self.assertFalse(data["quote_required_before_charge"])
@@ -187,6 +187,12 @@ class SkillManifest(unittest.TestCase):
 
     def test_declared_commands_exist_in_skill_docs(self):
         text = (ROOT / "SKILL.md").read_text("utf8")
+        for path in ("SKILL.md", "README.md", "agents/openai.yaml", "references/commands.md",
+                     "references/batches.md", "references/quality.md", "references/generation.md"):
+            body = (ROOT / path).read_text("utf8")
+            self.assertIn("1088×1088 JPG", body, path)
+            self.assertNotIn("两张 PNG", body, path)
+        self.assertIn("delivery_dirs", text)
         self.assertIn("scripts/recognize.py", text)
         self.assertIn("scripts/finalize.py", text)
         self.assertIn("scripts/arkgen.py", text)

@@ -156,7 +156,7 @@ def _assemble(batch, ledger, work):
         raise ValueError("原目录与复核范围不一致。")
     delivery.start(target)
     summary = delivery.combined(target, rows, work, selected, opts["sizes"], opts["jpg"],
-                                opts["originals"], opts["source_scope"])
+                                opts["originals"], opts["source_scope"], jpg_only=opts.get("jpg_only", False))
     report = delivery.audit(target, work, reviewed=True)
     batch["state"] = "complete" if report["delivery_ready"] else "stopped"
     ledger.save_batch(batch)
@@ -227,13 +227,13 @@ def advance(batch_id, decisions, work):
 
 def recover(args, work):
     """Find previous generations by exact original bytes, independently of today's prompt."""
-    from workflow import sizes_for
+    from workflow import delivery_options
     files, scope, excluded = recognize.gather(args, work)
     rows, errors = scan(files, scope)
     if errors or excluded:
         raise ValueError("原片不可读，未找回候选。")
     dest = delivery.reserve(args.out, scope, work.parent)
-    sizes = sizes_for(args)
+    export = delivery_options(args)
     found = {r["sha256"]: {} for r in rows}
     unresolved = set()
     if not (private_dir() / "ledger.sqlite3").is_file():
@@ -289,7 +289,7 @@ def recover(args, work):
                 "next": "未能唯一配对。先查 pending 或从原设备找回。已有外部结果用 local --candidate 与原片配对，禁止自动重做。"}
     delivery.start(dest)
     scope_info = {"folder": str(scope), "recursive": args.recursive} if scope else None
-    results = delivery.build(dest, rows, work, sizes=sizes, source_scope=scope_info)
+    results = delivery.build(dest, rows, work, **export, source_scope=scope_info)
     return {**summary, "out": str(dest), "results": results, "review": delivery.review(dest, work),
             "status": "ready_for_review" if results["complete"] else "partial",
             "next": "旧成品按现行清理要求逐图核对，包括整块无字缝标、铭牌和道具。单独处置缺件、待核项，禁止整批重做。"}

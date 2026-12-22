@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 
 import regions as review_regions
 import triage
-from pictures import atomic, canon, digest, image_bytes, on_white, opened, save_json, secure_bytes, sha
+from pictures import atomic, canon, digest, image_bytes, on_white, opened, save_json, secure_bytes, sha, white_record
 
 DETAIL_ROUTES = {"refine", "external"}
 
@@ -120,7 +120,7 @@ def _prepare(row, folder):
     return rendered, master
 
 
-def _write_item(row, folder, sizes, jpg, white_only, count):
+def _write_item(row, folder, sizes, jpg, white_only, count, jpg_only=False):
     import finalize
 
     prepared, master = _prepare(row, folder)
@@ -129,7 +129,7 @@ def _write_item(row, folder, sizes, jpg, white_only, count):
         raise ValueError("要求交付透明稿，但结果没有真实透明度。")
     options = {"generated": True} if row["kind"] in DETAIL_ROUTES else {}
     result = finalize.run_one(prepared, folder, "result", sizes, jpg, False, transparent=alpha,
-                              expected_count=count, **options)
+                              expected_count=count, jpg_only=jpg_only, **options)
     verdict = result["auto_verdict"]
     reasons = result["auto_reasons"]
     assets = []
@@ -137,7 +137,7 @@ def _write_item(row, folder, sizes, jpg, white_only, count):
         size = bitmap["size"]
         for field, kind, suffix in (("png", "white", ".png"), ("jpg", "white", ".jpg"),
                                     ("transparent", "alpha", ".png")):
-            if field == "png" or (field == "jpg" and jpg) or (field == "transparent" and alpha):
+            if field in bitmap:
                 assets.append((Path(bitmap[field]), f"{kind}/{size}", size, suffix))
     if alpha:
         assets.append((master, "alpha/master", None, ".png"))
@@ -174,14 +174,14 @@ def _proof(tile, column, file, background):
 
 
 def _quick_proof(out, item, row):
-    """One lossless view with the actual 1600 PNG on the right, never a thumbnail."""
-    white = max((r for r in item["files"] if r["path"].startswith("white/") and r["format"] == "PNG"),
-                key=lambda r: r["width"])
+    """Use the decoded delivery bytes on the right without further resampling or compression."""
+    white = white_record(item["files"])
     src = Path(row["path"])
     before = on_white(opened(secure_bytes(src, row["sha256"]), src.suffix)[0])
-    before.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-    after = opened(secure_bytes(out / white["path"], white["sha256"]), ".png")[0]
-    if after.mode != "RGB" or after.size != (1600, 1600):
+    before.thumbnail((white["width"], white["height"]), Image.Resampling.LANCZOS)
+    path = out / white["path"]
+    after = opened(secure_bytes(path, white["sha256"]), path.suffix)[0]
+    if after.mode != "RGB" or after.size != (white["width"], white["height"]):
         raise ValueError("单图复核页与白底规格不一致。")
     sheet = Image.new("RGB", (before.width + 12 + after.width, after.height), "#eef1f3")
     sheet.paste(before, (0, (after.height - before.height) // 2))
@@ -227,8 +227,7 @@ def _proof_pages(out, items, rows):
         # PNG remains authoritative, and transparent runs keep the third panel.
         files = items[0]["files"]
         if not any(f["path"].startswith("alpha/") for f in files):
-            white = max((f for f in files if f["path"].startswith("white/") and f["format"] == "PNG"),
-                        key=lambda f: f["width"])
+            white = white_record(files)
             panels = []
             for img_path in (rows[0]["path"], out / white["path"]):
                 frame, _, _ = opened(secure_bytes(img_path), Path(img_path).suffix)
@@ -286,8 +285,13 @@ def _csv_file(path, rows):
     atomic(path, buf.getvalue().encode("utf-8-sig"))
 
 
+def white_format(manifest):
+    """Before 4.5, jpg=True added an extra file alongside each PNG."""
+    return manifest.get("white_format", "both" if manifest["jpg"] else "png")
+
+
 def build(out, rows, work, *, sizes, jpg=False, originals=False, white_only=False, count=None, keep="",
-          source_scope=None):
+          source_scope=None, jpg_only=False):
     """out must have just been reserved by the caller. Every original gets one row."""
     if not rows or not sizes or not (out / ".ecommerce-output").is_file():
         raise ValueError("缺少原始清单、导出尺寸或本次输出位置。")
@@ -321,7 +325,8 @@ def build(out, rows, work, *, sizes, jpg=False, originals=False, white_only=Fals
                     secure_bytes(row["master"], row["master_sha256"])
                     verdict, reasons, assets, checks = previous
                 else:
-                    verdict, reasons, assets, checks = _write_item(row, Path(td), sizes, jpg, white_only, count)
+                    verdict, reasons, assets, checks = _write_item(row, Path(td), sizes, jpg, white_only, count,
+                                                                  jpg_only=jpg_only)
                 entry.update(verdict=verdict, reasons=reasons, checks=checks)
                 if verdict == "fail":
                     # Failed renders stay out of the white/alpha directories and all exported packs.
@@ -354,10 +359,10 @@ def build(out, rows, work, *, sizes, jpg=False, originals=False, white_only=Fals
         except (OSError, ValueError, KeyError) as exc:
             entry.update(verdict="fail", reasons=[str(exc) if isinstance(exc, ValueError) else "读取或导出失败"])
         items.append(entry)
-    return seal(out, work, items, private_rows, sizes, jpg, originals, source_scope)
+    return seal(out, work, items, private_rows, sizes, jpg, originals, source_scope, jpg_only)
 
 
-def seal(out, work, items, private_rows, sizes, jpg, originals, source_scope):
+def seal(out, work, items, private_rows, sizes, jpg, originals, source_scope, jpg_only=False):
     counts = {"pass": 0, "warn": 0, "fail": 0}
     for item in items:
         counts[item["verdict"]] += 1
@@ -372,6 +377,7 @@ def seal(out, work, items, private_rows, sizes, jpg, originals, source_scope):
     _csv_file(out / "issues.csv", [e for e in items if e["verdict"] != "pass"])
     token = (out / ".ecommerce-output").read_text("ascii")
     manifest = {"version": 2, "id": token, "sizes": sizes, "jpg": jpg,
+                "white_format": "jpg" if jpg_only else "both" if jpg else "png",
                 "originals": originals, "total": len(items), "counts": counts,
                 "manual_review_required": True, "items": items}
     if proof_hash:
@@ -391,11 +397,11 @@ def seal(out, work, items, private_rows, sizes, jpg, originals, source_scope):
         match = next((f for f in first.get("files", []) if f["path"].startswith(prefix)), None)
         if match:
             first_paths[key] = str(out / match["path"])
-    whites = [f for f in first.get("files", []) if f["path"].startswith("white/") and f["format"] == "PNG"]
-    if whites:
-        first_paths["max_white"] = str(out / max(whites, key=lambda f: f["width"])["path"])
+    largest = white_record(first.get("files", []))
+    if largest:
+        first_paths["max_white"] = str(out / largest["path"])
     return {"out": str(out), "counts": counts, "total": len(items), "first": first_paths,
-            "comparison": str(comparison),
+            "comparison": str(comparison), "sizes": sizes, "white_format": manifest["white_format"],
             **({"single_check": _single_check(first)} if proof_hash else {}),
             "proofs": str(review), "manifest": str(out / "manifest.json"), "checklist": str(out / "checklist.csv"),
             "issues": str(out / "issues.csv"), "manual_review_required": True,
@@ -542,8 +548,7 @@ def _checks(out, work, anchor, manifest, marks=False, *, decode=True):
         import recognize
         targets = []
         for item in manifest["items"]:
-            rec = next(f for f in item["files"] if f["format"] == "PNG" and
-                       f["path"].startswith(f"white/{max(manifest['sizes'])}/"))
+            rec = white_record(item["files"], max(manifest["sizes"]))
             targets.append(dict(rec, path=str(out / rec["path"]), index=item["id"]))
         hints = recognize.mark_hints(targets, work)
         if hints["scanned"]:
@@ -610,7 +615,8 @@ def _audit_locked(out, work, anchor, manifest, reviewed, pack, include_originals
     outstanding = rows is not None and bool(result["pending_ids"] or result["rejected_ids"])
     complete = result["complete"]
     ready = complete and reviewed and not result["detail_needed"] and not outstanding
-    result.update(status="reviewed" if ready else ("ready_for_review" if complete else "partial"),
+    result.update(sizes=manifest["sizes"], white_format=white_format(manifest),
+                  status="reviewed" if ready else ("ready_for_review" if complete else "partial"),
                   delivery_ready=ready)
     for field in ("detail_needed", "issues", "unexpected", "unchecked_zones"):
         result[field] = result[field][:50]
@@ -622,21 +628,29 @@ def _audit_locked(out, work, anchor, manifest, reviewed, pack, include_originals
             result["next"] = (review_next(result["detail_needed"]) if complete else
                               "先核实缺失、变化或预筛失败的文件，未生成压缩包。")
     if ready:
+        # Expose only the files that can go straight to a listing. Keep review
+        # sheets, receipts, original photos and alpha masters out of this set.
+        folders = [f"{kind}/{size}" for kind in ("white", "alpha") for size in manifest["sizes"]]
+        prefixes = tuple(folder + "/" for folder in folders)
+        deliverable = [f for f in files if f["path"].startswith(prefixes)]
+        present = {"/".join(f["path"].split("/", 2)[:2]) for f in deliverable}
+        result["delivery_dirs"] = [str(out / folder) for folder in folders if folder in present]
+        result["delivery_count"] = len(deliverable)
         if pack:
             dest = pack.expanduser()
             if dest.is_symlink() or out in dest.resolve().parents or work in dest.resolve().parents:
                 raise ValueError("请把压缩包放到结果目录及私有目录之外。")
-            prefixes = tuple(f"{kind}/{size}/" for kind in ("white", "alpha") for size in manifest["sizes"])
-            selected = [f for f in files if f["path"].startswith(prefixes)
-                        or (include_originals and f["path"].startswith("originals/"))]
+            selected = list(deliverable)
+            if include_originals:
+                selected.extend(f for f in files if f["path"].startswith("originals/"))
             _zip_checked(out, dest.resolve(), selected)
             result["packed_files"] = len(selected)
             result["includes_originals"] = include_originals
             result["zip"] = str(dest.resolve())
             result["zip_checked"] = True
-        if manifest.get("comparison_sha256"):
-            result["files"] = [str(out / r["path"]) for r in sorted(files, key=lambda f: -f["width"])
-                               if r["format"] == "PNG" and r["path"].startswith("white/")]
+        if manifest["total"] == 1:
+            result["files"] = [str(out / r["path"]) for r in sorted(
+                deliverable, key=lambda f: (f["path"].startswith("alpha/"), -f["width"]))]
         result["reviewed_rows"] = len(anchor["sources"])
         save_json(work / "deliveries" / (token + "-review.json"),
                   {**result, "manifest_sha256": anchor["manifest_sha256"],
@@ -721,8 +735,7 @@ def _regions(out, work, item, *, problems=None):
             path = out / "review" / name
             if (r["key"] != key or r["name"] != name or name in seen or r["zoom"] not in (6, 7, 8)
                     or not re.fullmatch(r"[a-f0-9]{64}", r["sha256"])
-                    or not any(f["path"].startswith(f"white/{r['size']}/") and f["format"] == "PNG"
-                               for f in item["files"])
+                    or not white_record(item["files"], r["size"])
                     or path.resolve().parent != out / "review"):
                 raise ValueError
             seen.add(name)
@@ -765,8 +778,7 @@ def detail(args, work):
     source, item = anchor["sources"][args.id - 1], manifest["items"][args.id - 1]
     validate_source(source)
     size = args.size or max(manifest["sizes"])
-    record = next((f for f in item["files"] if f["path"].startswith(f"white/{size}/")
-                   and f["format"] == "PNG"), None)
+    record = white_record(item["files"], size)
     if item["verdict"] == "fail" or not record or (out / "review").resolve() != out / "review":
         raise ValueError("无对应规格合格候选或复核目录异常。")
     white = _checked_path(out, record)
@@ -801,7 +813,7 @@ def detail(args, work):
                     "吊牌和专用挂绳，保留原流苏、功能件和非品牌装饰。"}
 
 
-def combined(out, rows, work, selections, sizes, jpg, originals, source_scope):
+def combined(out, rows, work, selections, sizes, jpg, originals, source_scope, *, jpg_only=False):
     """Copy verified bytes only. Never regenerate an already approved asset."""
     # Old manifests lack a master hash. Compare their full set of white files.
     _check_candidates((item["source_sha256"], item.get("master_sha256") or digest(_white_hashes(item)))
@@ -815,6 +827,8 @@ def combined(out, rows, work, selections, sizes, jpg, originals, source_scope):
             anchor, m = load(base, work)
             parts[base] = anchor, m, review_status(base, work, m)
         anchor, m, statuses = parts[base]
+        if m["sizes"] != list(sizes) or white_format(m) != ("jpg" if jpg_only else "both" if jpg else "png"):
+            raise ValueError("各组白底格式或规格不一致，请按相同规格本地导出。")
         pos = item["id"] - 1
         if (not 0 <= pos < m["total"] or anchor["sources"][pos] != source or m["items"][pos] != item
                 or item["verdict"] == "fail"):
@@ -869,7 +883,7 @@ def combined(out, rows, work, selections, sizes, jpg, originals, source_scope):
             atomic(dest, secure_bytes(src, region["sha256"]))
             secure_bytes(dest, region["sha256"])
         _save_regions(out, work, key, [r for _, r in group.values()])
-    summary = seal(out, work, items, private_rows, sizes, jpg, originals, source_scope)
+    summary = seal(out, work, items, private_rows, sizes, jpg, originals, source_scope, jpg_only)
     if approvals:
         _, manifest = load(out, work)
         with _detail_lock(work, manifest["id"]):

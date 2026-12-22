@@ -7,16 +7,17 @@
 发来普通商品原片说“美化”时用 `quick`。看清的单张照片直接从第一条命令开始。以一双鞋为例，`--pair` 说明有两件，`--issue external` 处理手脚和无关道具。没有这些情况就省略相应参数。
 
 ```sh
-"$PY" -B scripts/ecommerce.py quick --direct --input "$FILE" --out "$WORK/shoes" --pair --issue external
+"$PY" -B scripts/ecommerce.py quick --direct --input "$FILE" --out "$WORK/shoes" --pair \
+  --subject "一双毛绒拖鞋" --issue external --remove "左侧手指、右下露出的脚和地毯"
 ```
 
-打开 `comparison`，左侧原片按 EXIF 方向显示，最长边超过 1600 才缩小。右侧完整保留 1600 白底图像素。确认数量、材质、配色、摆法和清理位置。正常情况只需看这一页。若有无法判断的遮挡、漏标或缺件，按[验收说明](quality.md)查具体位置。通过目检后再执行下方命令。
+打开 `comparison`，左侧原片按 EXIF 方向显示，最长边超过 1088 才缩小。右侧按原尺寸展示解码后的 1088×1088 JPG，便于检查实际交付效果。确认数量、材质、配色、摆法和清理位置。正常情况只需看这一页。若有无法判断的遮挡、漏标或缺件，按[验收说明](quality.md)查具体位置。通过目检后再执行下方命令。
 
 ```sh
 "$PY" -B scripts/ecommerce.py audit --out "$WORK/shoes" --reviewed
 ```
 
-`delivery_ready=true` 时 `files` 依次给出 1600、1088 的 PNG 路径，直接交付。若失败只处理报告中的问题，不重新生图。此入口限一张明确原片、默认白底和默认模型，不接收多图、展开、对比、手动区域、额外模型或报价参数。要先询价时从一开始就用 `quote`。限定总预算用 `--max-cost-cny`。
+`delivery_ready=true` 时直接展示或附上 `files` 中唯一的 JPG。Agent 自行完成目检和验收，不让员工手动选图或转格式。若失败只处理报告中的问题，不重新生图。此入口限一张明确原片、默认白底和默认模型，不接收多图、展开、对比、手动区域、额外模型或报价参数。要先询价时从一开始就用 `quote`。限定总预算用 `--max-cost-cny`。
 
 ## 安装与凭据
 
@@ -108,11 +109,13 @@ python3 -B scripts/ecommerce.py setup
 - **明确要报价**时，把 `美化 --direct` 改为 `quote`，移除执行参数。看 `requested`、`unique_images`、`local`、`reused`、`skipped`、`price_breakdown` 和 `estimate.total_cny`。`to_generate` 是去重后的新增请求数，`images_to_send` 含参考图。只问价不提交。接受本次报价再换 `cutout --confirmed --expect "$CODE" --max-cost-cny "$CAP_CNY"`，其余参数不变。预演码一小时有效，只能用一次。参数或原片变化后不得沿用旧确认。纯复用无需确认码。
 - 为兼容旧脚本，裸 `cutout` 无执行参数时仍不产生新费用。不要把这个兼容入口当成日常工作流。用户已经要求先询价时，不用 `--direct` 代替报价确认。后台成本字段留作核账，平时直接交图。
 - 未指定模型默认 Flash。明确指定才用 `--model 5.5`。明确要求同条件对比才用 `--compare`，同图同提示词两款各一次。返回 `comparison.png` 和两套独立目录，只交选中版本。
-- `--size 1600x1600` 为生成尺寸，`--sizes 1088,1600` 为本地导出尺寸。`--transparent` 要求真实透明稿，`--white-only` 只要白底。普通原片生成透明图需明确选择 5.5。`quick`、`quote` 和 `cutout` 都支持 `--pair`，等同于 `--count 2`。成套两件同框只生成一张。
+- 默认生成底稿 `--size 1600x1600`，本地交付 `--sizes 1088 --format jpg`，每个原图位置一张 1088×1088 JPG。要 1088 成品只改 `--sizes`，勿改在线生成尺寸。`--format png` 只出 PNG，`--format both` 两种都出，`--jpg` 等同 `--format jpg`。多规格可指定 `--sizes 1088,1600`。换规格优先 `recover` 复用旧底稿，重新检查实际导出图。`--transparent` 要求真实透明 PNG 并附白底，`--white-only` 只要白底。普通原片生成透明图需明确选择 5.5。`quick`、`quote` 和 `cutout` 都支持 `--pair`，等同于 `--count 2`。成套两件同框只生成一张。
 - 多图及目录改走[分组验样和分拣](batches.md)。先 `inspect` 逐项看图，后续沿用相同范围和顺序。`cutout --brief` 先出每组代表样，复核通过才用 `advance` 处理下一轮。`--workers` 可取 1–4，默认 4。只有旧图或反馈先用 `review` 或 `recover`，禁止重复下单。
 - `cutout` 已包含收尾。若仅需换尺寸或完善排版，先用原稿或私有回执，不能因预筛提示重新生成。`timing_s.total` 是进程内处理时长，`generation` 是请求执行（含读写及复用）耗时，`export` 为本地收尾时长，单位秒。宿主思考、启动和查看文件的时间另计。
 
 ## 合并和交付
+
+只合并白底格式与规格一致的批次。旧版 PNG 和新版 JPG 需先按同一规格从底稿本地导出。通过验收后，`delivery_count` 是成品文件数，`delivery_dirs` 给出成品目录。只交付这些目录中的图片或已核验的压缩包。
 
 ```sh
 "$PY" -B scripts/ecommerce.py combine --folder "$ORIG" --recursive --inventory "$INVENTORY" --from "$WORK/local" "$WORK/cut" "$WORK/refined" --out "$WORK/all"

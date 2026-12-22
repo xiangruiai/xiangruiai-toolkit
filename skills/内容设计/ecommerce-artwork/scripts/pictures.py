@@ -63,6 +63,13 @@ def save_json(path, obj, replace=False):
            replace=replace)
 
 
+def white_record(files, size=None):
+    """Use the actual customer asset. Prefer PNG only for explicit dual exports."""
+    return max((f for f in files if f["path"].startswith("white/") and f["format"] in ("PNG", "JPEG")
+                and (size is None or f["width"] == f["height"] == size)),
+               key=lambda f: (f["width"], f["format"] == "PNG"), default=None)
+
+
 def image_bytes(im, fmt="PNG", **kwargs):
     buf = io.BytesIO()
     im.save(buf, format=fmt, **kwargs)
