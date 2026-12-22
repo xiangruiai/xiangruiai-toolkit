@@ -85,6 +85,111 @@ class Workflow(unittest.TestCase):
         doc["data"][0].update(b64_json=base64.b64encode(blob).decode(), background=body["background"])
         return FakeHTTPResponse(json.dumps(doc).encode())
 
+    def test_beautify_shortcuts_quote_then_submit_one_flash_edit_only_when_confirmed(self):
+        src = self.image("格纹衬衫.png", background="white")
+        args = ["--input", src, "--issue", "overlay", "--issue", "packaging", "--issue", "tag",
+                "--zones", "bottom-left,top-right,center", "--out", self.out, "--sizes", 256]
+        with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
+            for word in ("美化", "美美化", "抠图", "beautify", "cutout"):
+                q = self.cli(word, *args, expected=2)
+                self.assertEqual(q["status"], "needs_confirmation")
+                self.assertEqual(q["estimated_cost_cny"], .12)
+                self.assertEqual(q["price_breakdown"][0]["model"], "doubao-seedream-5-0-flash-260915")
+                self.assertEqual(q["images_sent"], 0)
+                self.assertTrue(q["confirmation_required"])
+                for requirement in ("keep a folded item folded", "packing bands", "flame",
+                                    "every layer", "text-free emblems", "bottom-left"):
+                    self.assertIn(requirement, q["prompt"])
+            post.assert_not_called()
+            auth = ["--confirmed", "--expect", q["expect"], "--max-cost-cny", ".12"]
+            self.cli("美化", *args, "--model", "5.5", *auth[:-1], ".18", expected=2)
+            old = self.cli("quote", *args, "--model", "5.5")
+            self.cli("美化", *args, "--confirmed", "--expect", old["expect"], "--max-cost-cny", ".18", expected=2)
+            post.assert_not_called()
+            done = self.cli("美化", *args, *auth)
+            self.assertEqual(done["new_cost_cny"], .12)
+            post.assert_called_once()
+            body = json.loads(post.call_args.args[0].data)
+            self.assertEqual(body["model"], arkgen.FLASH_MODEL)
+            self.assertEqual(body["background"], "opaque")
+            self.assertEqual(body["size"], "1600x1600")
+
+    def test_beautify_clean_local_file_needs_neither_key_nor_generation(self):
+        src = self.image(background="white")
+        with patch.dict(os.environ, {"ARK_API_KEY": ""}), patch.object(credentials, "prompt") as prompt:
+            r = self.cli("美化", "--input", src, "--out", self.out, "--sizes", 256)
+            self.assertEqual(r["status"], "ready_for_review")
+            self.assertEqual((r["network"], r["images_sent"], float(r["new_cost_cny"])), (False, 0, 0.0))
+            self.assertTrue(Path(r["results"]["first"]["white"]).is_file())
+            prompt.assert_not_called()
+
+    def test_desktop_setup_hidden_prompt_runs_once_and_does_not_expose_or_test_key(self):
+        env = {"ARK_API_KEY": "", "ECOMMERCE_ARK_KEY_FILE": ""}
+        with patch.dict(os.environ, env), patch.object(credentials, "can_prompt", return_value=True), \
+                patch.object(credentials, "prompt", return_value=self.guard_key) as popup:
+            self.assertFalse(self.cli("setup")["key_configured"])
+            self.assertIsNone(self.cli("setup", "--skip-key-check")["key_configured"])
+            popup.assert_not_called()
+            result = self.cli("setup", "--prompt-key")
+            self.assertEqual(result["key_prompt"], "configured")
+            self.assertTrue(result["key_configured"])
+            self.assertFalse(result["verified_online"])
+            self.assertEqual((result["network"], result["images_sent"], result["new_cost_cny"]), (False, 0, "0.00"))
+            self.assertEqual(self.cli("setup", "--prompt-key")["key_prompt"], "already_configured")
+            popup.assert_called_once_with(True, False)
+            path = self.root / ".config/ecommerce-artwork/ark.json"
+            self.assertEqual(json.loads(path.read_bytes())["api_key"], self.guard_key)
+            if os.name != "nt":
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def test_cancel_or_missing_desktop_keeps_local_use_and_no_key(self):
+        with patch.dict(os.environ, {"ARK_API_KEY": "", "ECOMMERCE_ARK_KEY_FILE": ""}), \
+                patch.object(credentials, "prompt", side_effect=credentials.PromptCancelled("cancel")) as popup:
+            for desktop, status in ((False, "unavailable"), (True, "cancelled")):
+                with patch.object(credentials, "can_prompt", return_value=desktop):
+                    result = self.cli("setup", "--prompt-key")
+                    self.assertEqual(result["key_prompt"], status)
+                    self.assertFalse(result["key_configured"])
+                    self.assertTrue(result["ready"])
+                    self.assertFalse(result["network"])
+            popup.assert_called_once()
+            self.assertFalse((self.root / ".config/ecommerce-artwork/ark.json").exists())
+            src = self.image(background="tan")
+            q = self.cli("美美化", "--input", src, expected=2)
+            self.assertIsNone(q["expect"])
+            self.assertEqual(q["estimated_cost_cny"], .12)
+            popup.assert_called_once()
+
+    def test_setup_does_not_overwrite_or_repeat_on_unreadable_or_invalid_config(self):
+        target = self.root / ".config/ecommerce-artwork/ark.json"
+        target.parent.mkdir(parents=True)
+        target.write_text('{"other_field": 1}', encoding="utf8")
+        with patch.dict(os.environ, {"ARK_API_KEY": "", "ECOMMERCE_ARK_KEY_FILE": ""}), \
+                patch.object(credentials, "can_prompt", return_value=True), \
+                patch.object(credentials, "prompt", return_value="bad key") as popup:
+            blocked = self.cli("setup", "--prompt-key")
+            self.assertEqual(blocked["key_prompt"], "needs_attention")
+            self.assertEqual(json.loads(target.read_bytes()), {"other_field": 1})
+            popup.assert_not_called()
+            target.unlink()
+            invalid = self.cli("setup", "--prompt-key")
+            self.assertEqual(invalid["key_prompt"], "needs_attention")
+            self.assertFalse(invalid["key_configured"])
+            self.assertFalse(target.exists())
+            popup.assert_called_once()
+
+    def test_prompt_command_keeps_key_out_of_windows_and_mac_command_lines(self):
+        import subprocess
+        result = subprocess.CompletedProcess([], 0, stdout=self.guard_key.encode(), stderr=b"")
+        with patch.object(credentials, "run_hidden", return_value=result) as launch:
+            for platform, os_name, flag in (("darwin", "posix", "with hidden answer"),
+                                            ("win32", "nt", "UseSystemPasswordChar = $true")):
+                with patch.object(credentials.sys, "platform", platform), patch.object(credentials.os, "name", os_name):
+                    self.assertEqual(credentials.prompt(gui=True), self.guard_key)
+                args = " ".join(launch.call_args.args[0])
+                self.assertIn(flag, args)
+                self.assertNotIn(self.guard_key, args)
+
     def test_all_categories_use_the_selected_finish_standard(self):
         for name in ("围巾", "手提包", "玻璃杯", "套装", "首饰", "数码相机", "拖鞋"):
             src = self.image(name + ".PNG", background="#B0A595")
@@ -94,7 +199,7 @@ class Workflow(unittest.TestCase):
                 self.assertNotIn("expect", q)
             for issue in ("tag", "brand", "text", "edge"):
                 q = self.cmd("quote", "--input", src, "--issue", issue, "--subject", name)
-                self.assertEqual(q["estimate"]["total_cny"], .18)
+                self.assertEqual(q["estimate"]["total_cny"], .12)
                 self.assertIn("text-free emblems", q["prompt"])
                 self.assertIn("Keep sewn labels", q["prompt"])
                 self.assertIn(name, q["prompt"])
@@ -132,15 +237,15 @@ class Workflow(unittest.TestCase):
         self.cli("quote", "--folder", self.raw, "--reference", ref, "--view", "flat-lay", expected=2)
         args.extend(["--reference", ref])
         q = self.cli("quote", *args)
-        self.assertEqual(q["estimated_cost_cny"], .23)
+        self.assertEqual(q["estimated_cost_cny"], .12)
         self.assertEqual(q["price_breakdown"][0]["input_images_per_request"], 2)
         self.assertEqual(q["sample"][0]["inputs"], [str(pic.resolve()), str(ref.resolve())])
         self.assertIn("unfold the garment", q["prompt"])
         self.assertIn("same product", q["prompt"])
         self.assertNotIn("keep a folded item folded", q["prompt"])
         self.assertNotIn("Do not move", q["prompt"])
-        self.assertEqual(self.cli("quote", *args, "--model", "flash")["estimated_cost_cny"], .12)
-        auth = ["--confirmed", "--expect", q["expect"], "--max-cost-cny", ".23"]
+        self.assertEqual(self.cli("quote", *args, "--model", "5.5")["estimated_cost_cny"], .23)
+        auth = ["--confirmed", "--expect", q["expect"], "--max-cost-cny", ".12"]
         with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
             original = ref.read_bytes()
             self.image("laid out.png", background="#313131")
@@ -187,18 +292,18 @@ class Workflow(unittest.TestCase):
         quote = self.cmd("quote", *args)
         self.assertEqual((quote["requested"], quote["unique_images"], quote["to_generate"]), (3, 2, 1))
         self.assertEqual(quote["same_batch_duplicates"], 1)
-        self.assertEqual(quote["estimate"]["total_cny"], .18)
+        self.assertEqual(quote["estimate"]["total_cny"], .12)
         self.assertEqual(self.cmd("cutout", *args)["status"], "needs_confirmation")
-        auth = ["--max-cost-cny", ".18", "--expect", quote["expect"], "--confirmed"]
+        auth = ["--max-cost-cny", ".12", "--expect", quote["expect"], "--confirmed"]
         with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
             for change in (["--count", 3], ["--standard", "preserve"], ["--no-originals"],
-                           ["--jpg"], ["--model", "flash"]):
+                           ["--jpg"], ["--model", "5.5"]):
                 with self.assertRaises((ValueError, arkgen.ArkError)):
                     self.cmd("cutout", *args, *change, *auth)
             self.assertFalse(self.out.exists())
             post.assert_not_called()
             done = self.cmd("cutout", *args, *auth)
-            self.assertEqual(done["new_cost_cny"], .18)
+            self.assertEqual(done["new_cost_cny"], .12)
             self.assertEqual(done["status"], "ready_for_review", done)
             self.assertFalse(done["delivery_ready"])
             self.assertEqual(src.read_bytes(), raw)
@@ -243,6 +348,8 @@ class Workflow(unittest.TestCase):
             post.assert_not_called()
             r = self.cli("cutout", *args, "--confirmed", "--expect", q["expect"], "--max-cost-cny", ".30")
             self.assertEqual((r["status"], post.call_count), ("comparison_ready", 2))
+            self.assertEqual([(Path(c["out"]).name, c["model"], c["unit_cny"]) for c in r["choices"]],
+                             [("5.5", arkgen.SEEDREAM_55, .18), ("flash", arkgen.FLASH_MODEL, .12)])
             self.assertTrue(Path(r["comparison"]).is_file())
             self.assertFalse((self.out / "manifest.json").exists())
             selected = self.cli("cutout", "--input", src, "--model", "flash", "--sizes", 256)
@@ -251,8 +358,10 @@ class Workflow(unittest.TestCase):
     def test_transparent_output_requires_supported_model_and_real_alpha(self):
         src = self.image(background="tan")
         args = ["--input", src, "--transparent", "--out", self.out, "--sizes", 256]
+        self.cli("quote", *args, expected=2)
         self.cli("quote", *args, "--model", "flash", expected=2)
         self.cli("quote", *args, "--compare", expected=2)
+        args.extend(["--model", "5.5"])
         with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post:
             q = self.cli("quote", *args)
             r = self.cli("cutout", *args, "--confirmed", "--expect", q["expect"], "--max-cost-cny", ".18")
@@ -339,7 +448,7 @@ class Workflow(unittest.TestCase):
         args = ["--input", src, "--out", self.root / "edited.png", "--subject", "insulated mug",
                 "--keep", "raised flower, handle", "--meta", self.root / "receipt.jsonl"]
         quote = self.cli("refine", *args, "--dry-run")
-        self.assertEqual(quote["estimate"]["total_cny"], .18)
+        self.assertEqual(quote["estimate"]["total_cny"], .12)
         self.assertNotIn("fringe", quote["prompt"].lower())
         self.assertIn("sewn labels", quote["prompt"])
         response = successful_doc()
@@ -423,7 +532,7 @@ class Workflow(unittest.TestCase):
     def test_estimate_with_no_key_is_not_permission_or_zero_price(self):
         src = self.image(background="tan")
         with patch.dict(os.environ, {"ARK_API_KEY": ""}):
-            for option, price in ((["--model", "flash"], .12), (["--model", "5.5"], .18),
+            for option, price in (([], .12), (["--model", "flash"], .12), (["--model", "5.5"], .18),
                                   (["--compare"], .30)):
                 q = self.cli("quote", "--input", src, *option)
                 self.assertIsNone(q["expect"])

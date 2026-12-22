@@ -9,6 +9,21 @@ import warnings
 REMINDER = "请在本机隐藏输入框配置你有权使用的火山方舟 API Key。无需把密钥发到聊天。仅保存本地配置，不会为验密钥而生图。"
 
 
+class PromptCancelled(ValueError):
+    """The operator dismissed the local dialog. Do not immediately reopen it."""
+
+
+def can_prompt():
+    """Only offer automatic prompts in a local desktop session."""
+    if any(os.environ.get(k) for k in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "CI")):
+        return False
+    if sys.platform == "darwin":
+        return os.access("/usr/bin/osascript", os.X_OK)
+    if os.name == "nt":
+        return os.environ.get("SESSIONNAME", "").lower() != "services" and bool(shutil.which("powershell.exe"))
+    return bool((os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("zenity"))
+
+
 def run_hidden(cmd, data=None):
     env = os.environ.copy()
     for name in ("ARK_API_KEY", "ECOMMERCE_ARK_KEY_FILE", "GH_TOKEN", "GITHUB_TOKEN"):
@@ -21,7 +36,7 @@ def run_hidden(cmd, data=None):
 
 def prompt(gui=False, stdin=False):
     title = "电商美工 · 火山方舟"
-    message = "请粘贴火山方舟 API Key。仅保存到本机，不会发起生成请求。"
+    message = "请粘贴火山方舟 API Key。仅保存到本机，不上传图片或收费。取消可稍后配置。"
     submit = "保存到本机"
     if stdin:
         if sys.stdin.isatty():
@@ -85,6 +100,10 @@ if ($f.ShowDialog() -eq 'OK') { [Console]::Out.Write($t.Text) } else { exit 1 }
         )
     else:
         raise ValueError("没有本地输入窗口。请在交互终端运行 auth 或使用宿主的秘密变量。")
+    if p.returncode:
+        cancelled = b"-128" in p.stderr if sys.platform == "darwin" else p.returncode == 1 and not p.stderr
+        if not cancelled:
+            raise ValueError("本机隐藏输入框不可用。请稍后在本地终端运行 auth。")
     if p.returncode or not p.stdout.strip():
-        raise ValueError("未完成输入。没有更改现有密钥。")
+        raise PromptCancelled("已取消输入。没有更改现有密钥。")
     return p.stdout.decode("ascii", "replace").strip()

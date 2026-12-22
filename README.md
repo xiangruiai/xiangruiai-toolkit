@@ -63,7 +63,7 @@ xiangruiai-toolkit/
     │   ├── im-digest/                   小时情报 · 跨微信与飞书的个人行动摘要（一天多档）
     │   └── group-activity-base/         微信群活跃度 → 飞书多维表格 + 仪表盘
     ├── 内容设计/
-    │   ├── ecommerce-artwork/           电商美工（Seedream 5.5 与 5.0 Flash，商品白底、去品牌与批量验收，独立 MIT）
+    │   ├── ecommerce-artwork/           电商美工（默认 Seedream 5.0 Flash，商品美化、白底与批量验收，独立 MIT）
     │   ├── xiangrui-video/               知识科普视频全自动产线（主题/链接 → 成片）
     │   ├── wechat-editorial/             公众号排版 v3 · md 一键转可粘贴 HTML
     │   ├── group-daily/                 微信群杂志风日报
@@ -221,16 +221,16 @@ codex plugin add xiangrui-taskboard@vantasma-codex
 
 | Skill | 用途 | 详情 |
 |---|---|---|
-| `ecommerce-artwork` | **电商美工**　全品类抠图、去字、去品牌标识与吊牌。可处理桌面文件和整批目录。复用合格底稿，在线只用 Seedream 5.5 或 5.0 Flash，每次收费先报人民币并确认。独立 MIT，允许商用 | [安装与用法](skills/内容设计/ecommerce-artwork/README.md) |
+| `ecommerce-artwork` | **电商美工**　全品类抠图、去字、去品牌标识与吊牌。可处理桌面文件和整批目录。附图说“美化”即可。复用合格底稿，在线默认 Seedream 5.0 Flash，每次收费先报人民币并确认。独立 MIT，允许商用 | [安装与用法](skills/内容设计/ecommerce-artwork/README.md) |
 | `xiangrui-video` | **知识视频产线**：丢一个主题或公众号链接 → 60-90s 竖屏知识科普成片（配音/字幕/CSS动画逐帧录制/封面全自动），品牌框架可换皮 | [README](skills/内容设计/xiangrui-video/README.md) |
 | `wechat-editorial` | **公众号排版 v3**：Markdown / Obsidian 一键转可粘贴的公众号 HTML，支持 base64 图片、翠绿卡片风、品牌动态尾卡和自动合规校验 | [README](skills/内容设计/wechat-editorial/README.md) |
 | `group-daily` | **群日报**：一个微信群一天的聊天 → 杂志风 HTML + PNG（依赖 [vchat CLI](cli/vchat)） | [README](skills/内容设计/group-daily/README.md) |
 | `group-daily-newspaper` | **群报**：微信群一天聊天 → 人民日报式 A3 报纸版，AI 自适应 2/4/6 版、每版精确等高、可印刷彩打（依赖 [vchat CLI](cli/vchat)） | [README](skills/内容设计/group-daily-newspaper/README.md) |
 | `ming-li` | **祥瑞命理**：八字四家合一 + 紫微 + 六爻 → 新中式古典风 HTML 卷轴 + PNG 长图 | [README](skills/内容设计/ming-li/README.md) |
 
-把下面这段发给本机 Agent 安装电商美工。装好后附图说“抠图”，也可以说“把桌面秋冬新品文件夹里的商品做成 1600 方图”。
+把下面这段发给本机 Agent 安装电商美工。装好后附商品原图说“美化”即可。缺少密钥时，支持弹窗的本机桌面会显示隐藏输入框。
 
-> 请从 https://github.com/xiangruiai/xiangruiai-toolkit 的 main 分支只安装 `skills/内容设计/ecommerce-artwork`「电商美工」。先检查本机环境，升级前备份旧版。安装后自检，告诉我版本和当前 Agent 能否识别它。缺少火山方舟 API Key 时，请打开本机隐藏输入框提醒我填写，不要让我把密钥发进聊天。以后说“抠图”就按全品类规则处理，在线只用 Seedream 5.5 或 5.0 Flash。每次收费前先报人民币总价，等我确认。现在只安装和自检，不上传图片。
+> 请从 https://github.com/xiangruiai/xiangruiai-toolkit 的 main 分支只安装或升级 `skills/内容设计/ecommerce-artwork`「电商美工」。用它的 install.py 安装到当前本机 Agent，升级前备份已有版本。核实版本和技能识别情况。缺少火山方舟 API Key 时用本机隐藏输入框填写，已有配置直接复用。不要让我把密钥发到聊天。以后我发商品原图或说“美化”就按默认标准处理，在线默认用 Seedream 5.0 Flash。每次收费先报人民币，等我确认。这次只安装自检，不上传图片。
 
 ### 📊 数据抓取
 

@@ -71,7 +71,7 @@ class Approval(Safety):
             self.assertEqual(arkgen.resolve_key(), (None, None))
             q = self.dry()
             self.assertIsNone(q["expect"])
-            self.assertEqual(q["estimate"]["total_cny"], .18)
+            self.assertEqual(q["estimate"]["total_cny"], .12)
         self.assert_no_posts()
 
     def test_credential_file_and_inline_key_can_never_be_used_as_prompt(self):
@@ -83,9 +83,9 @@ class Approval(Safety):
 
     def test_invalid_or_insufficient_budget_and_unpriced_jobs(self):
         ticket = self.ticket()
-        for value in ("nan", "NaN", "inf", "Infinity", "-1", "0", "1e999", "0.17999999"):
+        for value in ("nan", "NaN", "inf", "Infinity", "-1", "0", "1e999", "0.11999999"):
             self.run_json(self.argv + ticket[:-1] + [value], 2)
-        self.assertIsNone(self.dry(self.argv + ["--max-cost-cny", ".17"])["expect"])
+        self.assertIsNone(self.dry(self.argv + ["--max-cost-cny", ".11"])["expect"])
         for flag, val in [("--size", "512x512"), ("--size", "4K"), ("--size", "4800x4000"),
                           ("--size", "0x2048"), ("--size", "8000x120"), ("--size", "auto"),
                           ("--model", "not-priced")]:
@@ -178,7 +178,7 @@ class Preflight(Safety):
                 self.assertFalse(doc["dependencies"]["ready"])
                 self.assertIn("Pillow", proc.stdout)
             else:
-                self.assertEqual(doc["total_cny"], .18)
+                self.assertEqual(doc["total_cny"], .12)
 
     def test_exif_rotation_and_metadata_are_resolved_before_charging(self):
         from PIL import Image
@@ -218,7 +218,7 @@ class Preflight(Safety):
         self.assert_no_posts()
 
     def test_preserves_bear_logo_and_pair_without_prompting_for_fringe(self):
-        doc = self.dry(self.argv + ["--standard", "preserve",
+        doc = self.dry(self.argv + ["--model", "5.5", "--standard", "preserve",
                                     "--keep", "both slippers; bear logo; color, texture and angle",
                                     "--extra", "Retain the complete pair.", "--background", "transparent"])
         prompt = doc["prompt"].lower()
@@ -253,9 +253,9 @@ class Preflight(Safety):
         self.assert_no_posts()
 
     def test_budget_for_each_model_and_multireference_count(self):
-        q = self.dry(self.argv + ["--input", *([str(self.src)] * 10), "--bundle"])
+        q = self.dry(self.argv + ["--model", "5.5", "--input", *([str(self.src)] * 10), "--bundle"])
         self.assertEqual(q["estimate"]["total_cny"], .63)
-        self.assertEqual(self.dry(self.argv + ["--size", "3840x2160"])["estimate"]["total_cny"], .57)
+        self.assertEqual(self.dry(self.argv + ["--model", "5.5", "--size", "3840x2160"])["estimate"]["total_cny"], .57)
         for model in ("flash", "5.0-flash", arkgen.FLASH_MODEL):
             self.dry(self.argv + ["--model", model, "--size", "2880x2880"], 2)
             self.dry(self.argv + ["--model", model, "--background", "transparent"], 2)
@@ -263,7 +263,7 @@ class Preflight(Safety):
 
     def test_unlisted_models_block_pricing_transport_and_entire_mixed_plan(self):
         models = self.run_json(["models"])
-        self.assertEqual([m["model"] for m in models["models"]], [arkgen.DEFAULT_MODEL, arkgen.FLASH_MODEL])
+        self.assertEqual([m["model"] for m in models["models"]], [arkgen.FLASH_MODEL, arkgen.SEEDREAM_55])
         self.assertEqual(models["default_model"], arkgen.DEFAULT_MODEL)
         for model in ("doubao-seedream-4-0-20260415", "doubao-seedream-5-0-pro-260628", "5.0", "unknown"):
             self.run_json(["estimate", "--model", model], 2)
@@ -302,14 +302,14 @@ class Preflight(Safety):
         argv += ["--concurrency", "1"]
         q = self.dry(argv)
         self.assertEqual((q["to_generate"], q["reused"], q["estimate"]["total_cny"]), (2, 1, .30))
-        self.network.side_effect = [response(), response(successful_doc(model=arkgen.FLASH_MODEL))]
+        self.network.side_effect = [response(successful_doc(model=arkgen.SEEDREAM_55)), response()]
         run = self.run_json(argv + self.ticket(argv))
         self.assertEqual((run["requests"], run["reused"], run["cost_estimate_cny"]), (2, 1, .30))
         sent = [json.loads(call.args[0].data) for call in self.network.call_args_list]
-        self.assertEqual([p.pop("model") for p in sent], [arkgen.DEFAULT_MODEL, arkgen.FLASH_MODEL])
+        self.assertEqual([p.pop("model") for p in sent], [arkgen.SEEDREAM_55, arkgen.FLASH_MODEL])
         self.assertEqual(sent[0], sent[1])
         verified = arkgen.verified_outputs(argv[1:])
-        self.assertEqual([v["model"] for v in verified], [arkgen.DEFAULT_MODEL, arkgen.FLASH_MODEL, arkgen.FLASH_MODEL])
+        self.assertEqual([v["model"] for v in verified], [arkgen.SEEDREAM_55, arkgen.FLASH_MODEL, arkgen.FLASH_MODEL])
         self.assertEqual([v["estimated_cny"] for v in verified], [.18, .12, .12])
         self.assertEqual({v["prompt_sha256"] for v in verified}, {arkgen.digest(sent[0]["prompt"].encode())})
         self.assertEqual({(v["size"], v["background"]) for v in verified}, {("1600x1600", "opaque")})
@@ -369,11 +369,11 @@ class Preflight(Safety):
         argv = self.plan_argv(rows)
         q = self.dry(argv)
         self.assertEqual((q["planned"], q["to_generate"], q["reused"]), (4000, 1, 3999))
-        self.assertEqual(q["estimate"]["total_cny"], .18)
+        self.assertEqual(q["estimate"]["total_cny"], .12)
         for i, row in enumerate(rows):
             row["extra"] = str(i)
         q = self.dry(self.plan_argv(rows) + ["--max-cost-cny", "50"])
-        self.assertEqual((q["to_generate"], q["estimate"]["total_cny"]), (4000, 720.0))
+        self.assertEqual((q["to_generate"], q["estimate"]["total_cny"]), (4000, 480.0))
         self.assertFalse(q["within_budget"])
         self.assertIsNone(q["expect"])
         self.assertNotIn("requests", q)
@@ -396,7 +396,7 @@ class Preflight(Safety):
                     self.assertIn(term, p)
                 self.assertNotIn("preserve all original text", p)
                 self.assertNotIn("fringe", p)
-        q = self.dry(self.argv + ["--keep", "both slippers and their embroidered bear motifs",
+        q = self.dry(self.argv + ["--model", "5.5", "--keep", "both slippers and their embroidered bear motifs",
                                   "--background", "transparent"])
         self.assertIn("embroidered bear motifs", q["prompt"])
         self.assertNotIn("white", q["prompt"].lower())
@@ -414,7 +414,7 @@ class Preflight(Safety):
         self.assertIn("every layer", q["prompt"])
         self.assertIn("right, bottom-left", q["prompt"])
         self.assertIn("unfold the garment", q["prompt"])
-        self.assertEqual(q["estimate"]["total_cny"], .23)
+        self.assertEqual(q["estimate"]["total_cny"], .12)
         self.assertEqual(q["sample"][0]["zones"], ["right","bottom-left"])
         row["view"] = "invent"
         self.dry(self.plan_argv([row]), 2)
@@ -485,7 +485,7 @@ class Recovery(Safety):
         with mock.patch.object(arkgen.time, "sleep"):
             doc = self.run_json(argv + self.ticket(argv))
         self.assertEqual((doc["requests"], doc["succeeded"], doc["pending"]), (2, 1, 0))
-        self.assertEqual(doc["cost_estimate_cny"], .18)
+        self.assertEqual(doc["cost_estimate_cny"], .12)
         self.assertEqual(self.network.call_count, 2)
 
     def test_reconciliation_records_only_and_requires_fresh_confirmation(self):
@@ -512,7 +512,7 @@ class Recovery(Safety):
             self._run(paid)
         items = self.run_json(["pending"])["items"]
         self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["pre_estimate_cny"], .18)
+        self.assertEqual(items[0]["pre_estimate_cny"], .12)
         self.assertIsNone(items[0]["cost_estimate_cny"])
         self.assertIn("待核", self.dry(code=2)["error"])
         self.run_json(paid, 2)
@@ -550,7 +550,7 @@ class Recovery(Safety):
         result = self.run_json(argv + self.ticket(argv), 2)
         self.assertEqual((result["requests"], result["pending"], result["succeeded"]), (2, 1, 1))
         self.assertIsNone(result["cost_estimate_cny"])
-        self.assertEqual(result["known_cost_estimate_cny"], .18)
+        self.assertEqual(result["known_cost_estimate_cny"], .12)
         self.assertEqual(self.network.call_count, 2)
 
 
@@ -569,7 +569,7 @@ class ReceiptValidation(Safety):
 
     def test_jpeg_and_preset_use_real_result_dimensions_and_formats(self):
         dest = self.tmp / "other.jpg"
-        argv = self.argv + ["--out", str(dest), "--output-format", "jpeg", "--size", "2K"]
+        argv = self.argv + ["--model", "5.5", "--out", str(dest), "--output-format", "jpeg", "--size", "2K"]
         data = {"b64_json": base64.b64encode(image_bytes(2368, 1776, "JPEG")).decode(),
                 "size": "2368x1776", "background": "opaque", "output_format": "jpeg"}
         self.network.side_effect = [response({"data": [data]})]
@@ -584,7 +584,7 @@ class ReceiptValidation(Safety):
         self.network.side_effect = [response(doc)]
         result = self.run_json(self.argv + self.ticket())
         self.assertEqual(result["pre_estimate_cny"], result["cost_estimate_cny"])
-        self.assertEqual(result["cost_estimate_cny"], .18)
+        self.assertEqual(result["cost_estimate_cny"], .12)
 
     def test_corrupt_and_contradictory_responses_never_create_good_records(self):
         base = successful_doc()
@@ -663,8 +663,8 @@ class ReceiptValidation(Safety):
         self.assertEqual(self.network.call_count, 1)
 
     def test_transparent_background_and_flattened_sidecar_require_matched_hashes(self):
-        argv = self.argv + ["--background", "transparent", "--flatten-white"]
-        doc = successful_doc()
+        argv = self.argv + ["--model", "5.5", "--background", "transparent", "--flatten-white"]
+        doc = successful_doc(model=arkgen.SEEDREAM_55)
         doc["data"][0].update(background="transparent",
                               b64_json=base64.b64encode(image_bytes(transparent=True)).decode())
         self.network.side_effect = [response(doc)]

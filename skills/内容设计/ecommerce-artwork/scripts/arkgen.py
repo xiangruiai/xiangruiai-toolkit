@@ -42,8 +42,10 @@ import regions
 from ark_ledger import ArkError, QUOTE_TTL, digest, fingerprint, open_ledger, private_dir
 
 
-DEFAULT_MODEL = "doubao-seedream-5-5-261028"
+SEEDREAM_55 = "doubao-seedream-5-5-261028"
 FLASH_MODEL = "doubao-seedream-5-0-flash-260915"
+DEFAULT_MODEL = FLASH_MODEL
+COMPARISON_MODELS = (SEEDREAM_55, FLASH_MODEL)
 ENDPOINT = "https://ark.cn-beijing.volces.com/api/v3/images/generations"
 DEFAULT_SIZE = "1600x1600"
 DEFAULT_CONCURRENCY = 4
@@ -59,7 +61,16 @@ PRESETS = {"1K": 1024, "1.5K": 1536, "2K": 2048}
 # 官方基础价（元，2026-12-22 核对；实际扣费以火山方舟账单为准）。
 # output_tiers: [(像素上限, 元/张, 档位说明)]；上限 None 表示不分档按张计费。
 MODELS = {
-    DEFAULT_MODEL: {
+    FLASH_MODEL: {
+        "label": "Seedream 5.0 Flash",
+        "input_image_cny": 0.0,
+        "first_input_free": True,
+        "output_tiers": [(None, 0.12, "按张（输入免费）")],
+        "max_ref_images": 10,
+        "transparent": "仅可用一张确含透明或半透明像素的参考图生成透明 PNG。",
+        "notes": "默认用于商品美化、白底和精修。按输出张数计费。",
+    },
+    SEEDREAM_55: {
         "label": "Seedream 5.5",
         "input_image_cny": 0.05,
         "first_input_free": False,
@@ -70,16 +81,7 @@ MODELS = {
         ],
         "max_ref_images": 10,
         "transparent": "支持文生/图生 RGBA，须 output_format=png",
-        "notes": "本脚本默认使用单图编辑，支持原生透明底。",
-    },
-    FLASH_MODEL: {
-        "label": "Seedream 5.0 Flash",
-        "input_image_cny": 0.0,
-        "first_input_free": True,
-        "output_tiers": [(None, 0.12, "按张（输入免费）")],
-        "max_ref_images": 10,
-        "transparent": "仅可用一张确含透明或半透明像素的参考图生成透明 PNG。",
-        "notes": "按图计费。",
+        "notes": "显式选择，支持普通照片生成原生透明底。",
     },
 }
 
@@ -150,7 +152,7 @@ def norm_model(model_id):
         return value
     name = re.sub(r"[\s_-]+", "-", value).removeprefix("seedream-")
     if name in {"5.5", "5-5"}:
-        return DEFAULT_MODEL
+        return SEEDREAM_55
     if name in {"flash", "5.0-flash", "5-0-flash", "5.0flash"}:
         return FLASH_MODEL
     return value
@@ -177,7 +179,7 @@ def checked_size(model, size):
     if not dims or min(dims) <= 0 or max(dims) > MAX_INPUT_ASPECT * min(dims):
         raise ArkError("尺寸无效。请给受支持的分辨率或宽x高，宽高比需在 1:16 到 16:1 之间。")
     preset = str(size).strip().upper()
-    limit = 8294400 if model == DEFAULT_MODEL else 4624220
+    limit = 8294400 if model == SEEDREAM_55 else 4624220
     if not 921600 <= dims[0] * dims[1] <= limit:
         raise ArkError(f"输出尺寸超范围，本模型允许 921600 至 {limit} 像素。")
     return preset if preset in PRESETS else f"{dims[0]}x{dims[1]}"
@@ -727,8 +729,8 @@ def _make_job(no, row, args, base, protected, by_path, decoded):
         raise ArkError("背景、输出或返回格式无效。")
     if opts.background == "transparent" and opts.output_format != "png":
         raise ArkError("background=transparent 时必须 output_format=png。")
-    if opts.background == "auto" and opts.model != DEFAULT_MODEL:
-        raise ArkError("只有 5.5 支持自动背景。")
+    if opts.background == "auto" and opts.model != SEEDREAM_55:
+        raise ArkError("Flash 不支持自动背景。如需使用 5.5，请先明确选择并重新报价。")
     paths = [_at(base, x) for x in values]
     refs = [_reference(p, by_path, decoded) for p in paths]
     if opts.view == "flat-lay":
@@ -736,7 +738,8 @@ def _make_job(no, row, args, base, protected, by_path, decoded):
             raise ArkError("展开需要独立的同款同色平铺参考图，不能复制原片或只给一张。")
     if opts.background == "transparent" and opts.model == FLASH_MODEL:
         if len(refs) != 1 or refs[0]["background"] != "transparent":
-            raise ArkError("Seedream 5.0 Flash 透明输出需要一张确含透明或半透明像素的参考图。")
+            raise ArkError("Seedream 5.0 Flash 透明输出需要一张确含透明或半透明像素的参考图。"
+                           "普通照片可先做白底。如需换用 5.5 做透明底，请先明确选择并重新报价。")
     prompt, source = _prompt(opts, base, protected)
     ext = ".png" if opts.output_format == "png" else ".jpg"
     if row.get("out"):
@@ -1241,9 +1244,9 @@ def cmd_models(_args):
         "default_max_cost_cny": None,
         "endpoint": ENDPOINT,
         "examples": {
+            "seedream50_flash_edit": {"inputs_cny": 0.0, "outputs_cny": 0.12, "total_cny": 0.12},
             "seedream55_1600_edit": {"inputs_cny": 0.05, "outputs_cny": 0.13, "total_cny": 0.18},
             "seedream55_2k_edit": {"inputs_cny": 0.05, "outputs_cny": 0.23, "total_cny": 0.28},
-            "seedream50_flash_edit": {"inputs_cny": 0.0, "outputs_cny": 0.12, "total_cny": 0.12},
         },
         "models": out,
     }
@@ -1273,8 +1276,8 @@ def build_parser():
     g.add_argument("--fringe", help="仅在商品确有流苏等细节时显式指定")
     g.add_argument("--extra", help="追加一句话")
     g.add_argument("--model", type=norm_model, default=DEFAULT_MODEL,
-                   help="5.5（默认）、flash、5.0-flash 或对应的完整模型 ID")
-    g.add_argument("--size", default=DEFAULT_SIZE, help=f"输出尺寸：1K/1.5K/2K 或 WxH（默认 {DEFAULT_SIZE}，2.56M 像素落 0.13 元档）")
+                   help="flash（默认）、5.0-flash、5.5 或对应的完整模型 ID")
+    g.add_argument("--size", default=DEFAULT_SIZE, help=f"输出尺寸：1K/1.5K/2K 或 WxH（默认 {DEFAULT_SIZE}）")
     g.add_argument("--background", choices=["opaque", "transparent", "auto"], default="opaque")
     g.add_argument("--output-format", dest="output_format", choices=["png", "jpeg"], default="png")
     g.add_argument("--response-format", dest="response_format", choices=["b64_json", "url"], default="b64_json")
@@ -1298,7 +1301,7 @@ def build_parser():
 
     e = sub.add_parser("estimate", allow_abbrev=False, help="下单前报价（不联网）")
     e.add_argument("--model", type=norm_model, default=DEFAULT_MODEL,
-                   help="5.5（默认）、flash、5.0-flash 或对应的完整模型 ID")
+                   help="flash（默认）、5.0-flash、5.5 或对应的完整模型 ID")
     e.add_argument("--size", default=DEFAULT_SIZE)
     e.add_argument("--inputs", type=int, default=1, help="每张输出的参考图张数（默认 1）")
     e.add_argument("--images", type=int, default=1, help="每次请求的输出图张数（普通生图=1）")

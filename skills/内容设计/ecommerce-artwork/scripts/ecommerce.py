@@ -13,8 +13,9 @@ import credentials
 import regions
 import recognize
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 NAME = "ecommerce-artwork"
+BEAUTIFY_ALIASES = ("beautify", "美化", "美美化", "抠图")
 LIBS = {"PIL": "Pillow>=10", "numpy": "numpy>=1.24", "scipy": "scipy>=1.10"}
 
 
@@ -81,8 +82,31 @@ def setup(skip=False):
                     "models": [arkgen.MODELS[m]["label"] for m in arkgen.MODELS],
                     "scripts": "scripts/arkgen.py", "billed": True},
         "quote_required_before_charge": True, "network": False, "images_sent": 0, "new_cost_cny": "0.00",
-        "next": next_step,
+        "key_prompt": "skipped" if skip else "not_requested", "next": next_step,
     }
+
+
+def setup_with_prompt():
+    """One private local prompt, only on setup requests that allow interaction."""
+    result = setup()
+    if not result["ready"]:
+        return result
+    if result["key_configured"]:
+        return {**result, "key_prompt": "already_configured"}
+    if not credentials.can_prompt():
+        return {**result, "key_prompt": "unavailable",
+                "next": "当前没有可用的本机隐藏输入框。请使用交互终端 auth 或宿主秘密变量 ARK_API_KEY。"
+                        "仍可本地预检和估价，请勿把密钥发到聊天。"}
+    try:
+        ark_auth(argparse.Namespace(gui=True, stdin=False, replace=False))
+    except credentials.PromptCancelled:
+        return {**result, "key_prompt": "cancelled",
+                "next": "已取消填写。可以先做本地预检和估价，需要在线美化时再用 auth --gui 打开隐藏输入框。"}
+    except (OSError, ValueError):
+        return {**setup(), "key_prompt": "needs_attention",
+                "next": "未能完成密钥配置，请检查本机隐藏输入框、已有配置及文件权限。"
+                        "可稍后使用 auth --gui 或宿主秘密变量 ARK_API_KEY。请勿将密钥发到聊天。"}
+    return {**setup(), "key_prompt": "configured"}
 
 
 def ark_auth(args):
@@ -120,13 +144,18 @@ def parser():
     root = SafeParser(description=__doc__, allow_abbrev=False)
     commands = root.add_subparsers(dest="action", required=True)
 
-    def action(name, help_text):
-        return commands.add_parser(name, allow_abbrev=False, help=help_text)
+    def action(name, help_text, aliases=()):
+        cmd = commands.add_parser(name, allow_abbrev=False, help=help_text, aliases=aliases)
+        cmd.set_defaults(action=name)
+        return cmd
 
     action("version", "技能版本")
     for name in ("setup", "doctor"):
         cmd = action(name, "检查运行环境与密钥状态，默认不联网")
-        cmd.add_argument("--skip-key-check", action="store_true")
+        checks = cmd.add_mutually_exclusive_group()
+        checks.add_argument("--skip-key-check", action="store_true")
+        if name == "setup":
+            checks.add_argument("--prompt-key", action="store_true", help="仅缺少密钥时弹出一次本机隐藏输入框")
     cmd = action("auth", "在本机安全录入凭据")
     cmd.add_argument("--provider", choices=["ark"], default="ark")
     prompt = cmd.add_mutually_exclusive_group()
@@ -139,7 +168,7 @@ def parser():
     for name, hint in [("quote", "核算本次清单，不上传"), ("cutout", "方舟单图与批量做白底，优先复用，收费先报价"),
                        ("local", "只做本地白底、透明底稿整理和验收"),
                        ("finish", "以 -- 分隔交付参数和已完成的精修参数，按原图逐项核对")]:
-        cmd = action(name, hint)
+        cmd = action(name, hint, BEAUTIFY_ALIASES if name == "cutout" else ())
         if name != "finish":
             data = cmd.add_mutually_exclusive_group(required=True)
             data.add_argument("--input", nargs="+", metavar="FILE")
@@ -160,7 +189,7 @@ def parser():
             cmd.add_argument("--candidate", nargs="+", type=Path, help="既有修图候选，与输入一一对应，仅本地验收")
         if name in ("cutout", "quote"):
             models = cmd.add_mutually_exclusive_group()
-            models.add_argument("--model", default="5.5", help="5.5 或 flash，默认只用 5.5")
+            models.add_argument("--model", default=arkgen.DEFAULT_MODEL, help="默认使用 flash，可明确选择 5.5")
             models.add_argument("--compare", action="store_true", help="同一张图，两个模型各生成一次，须单独确认")
             cmd.add_argument("--view", choices=["original", "flat-lay"], default="original",
                              help="保持原摆法。仅要求展开时用 flat-lay，须提供已核对的同款参考。")
@@ -229,6 +258,8 @@ def run(args, parameters=()):
     if args.action == "version":
         return {"skill": NAME, "skill_version": VERSION}
     if args.action in {"setup", "doctor"}:
+        if getattr(args, "prompt_key", False):
+            return setup_with_prompt()
         return setup(args.skip_key_check)
     if args.action == "auth":
         return ark_auth(args)

@@ -33,22 +33,44 @@ def make_synthetic(tmp):
 
 
 class SkillManifest(unittest.TestCase):
+    def test_installer_no_desktop_and_existing_key_are_unattended(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "USERPROFILE": td, "WORKBUDDY_HOME": str(Path(td) / ".workbuddy"),
+                   "ECOMMERCE_ARTWORK_HOME": str(Path(td) / "data"), "CI": "true",
+                   "ARK_API_KEY": "", "ECOMMERCE_ARK_KEY_FILE": ""}
+            sentinel = "dummy-test-credential-not-for-use"
+            with patch.dict(os.environ, env):
+                for key, status in (("", "unavailable"), (sentinel, "already_configured")):
+                    os.environ["ARK_API_KEY"] = key
+                    receipt = run_cli(ROOT / "install.py", "--agent", "workbuddy")
+                    self.assertEqual(receipt.returncode, 0)
+                    self.assertNotIn(sentinel, receipt.stdout + receipt.stderr)
+                    data = json.loads(receipt.stdout)
+                    self.assertTrue(data["installed"])
+                    self.assertEqual(data["key_prompt"], status)
+                    self.assertEqual(data["key_configured"], bool(key))
+                    self.assertFalse(data["network"])
+                    self.assertFalse(data["verified_online"])
+                    self.assertEqual(data["images_sent"], 0)
+                self.assertFalse(list(Path(td).rglob("ark.json")))
+
     def test_setup_reports_three_routes_and_zero_network(self):
         p = run_cli(SCRIPTS / "ecommerce.py", "setup", "--skip-key-check")
         self.assertEqual(p.returncode, 0, p.stderr)
         data = json.loads(p.stdout)
-        self.assertEqual(data["skill_version"], "4.0.0")
+        self.assertEqual(data["skill_version"], "4.1.0")
         self.assertEqual(data["default_standard"], "clean")
         self.assertEqual(set(data["routes"]), {"local", "cutout", "refine"})
         self.assertTrue(data["quote_required_before_charge"])
         self.assertFalse(data["local_cutout"])
-        self.assertEqual([m.lower() for m in data["ark_api"]["models"]], ["seedream 5.5", "seedream 5.0 flash"])
+        self.assertEqual([m.lower() for m in data["ark_api"]["models"]], ["seedream 5.0 flash", "seedream 5.5"])
         self.assertIsNone(data["key_configured"])
         self.assertEqual(data["new_cost_cny"], "0.00")
         self.assertFalse(data["network"])
-        self.assertEqual(data["ark_api"]["default_model"], "doubao-seedream-5-5-261028")
+        self.assertEqual(data["ark_api"]["default_model"], "doubao-seedream-5-0-flash-260915")
         self.assertEqual(data["ark_api"]["scripts"], "scripts/arkgen.py")
-        self.assertEqual(data["ark_api"]["default_unit_cny"], 0.18)
+        self.assertEqual(data["ark_api"]["default_unit_cny"], 0.12)
         self.assertIsNone(data["ark_api"]["configured"])
 
     def test_install_manifest_lists_runtime_references_and_tests(self):
@@ -139,7 +161,7 @@ class SkillManifest(unittest.TestCase):
             env = {"HOME": td, "USERPROFILE": td, "ARK_API_KEY": "", "ECOMMERCE_ARK_KEY_FILE": "",
                    "WORKBUDDY_HOME": str(home / ".workbuddy"), "ECOMMERCE_ARTWORK_HOME": str(home / "data")}
             with patch.dict(os.environ, env):
-                receipt = run_cli(ROOT / "install.py", "--agent", "workbuddy")
+                receipt = run_cli(ROOT / "install.py", "--agent", "workbuddy", "--no-prompt")
                 self.assertEqual(receipt.returncode, 0, receipt.stderr)
                 status = json.loads(receipt.stdout)
                 self.assertFalse(status["key_configured"])
