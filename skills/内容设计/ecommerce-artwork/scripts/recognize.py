@@ -270,7 +270,7 @@ def mark_hints(rows, work):
     return {"status": "ok" if not missed else ("partial" if scanned else "unavailable"),
             "scanned": scanned, "unavailable": len(missed), "possible_marks": len(matches),
             "sample": matches[:5], "report": str(path), "manual_review_required": True,
-            "next": "逐处看原图，核实文字、条码、无字品牌图标、促销贴片和成叠吊牌。检测空白或不可用时仍须目检。"}
+            "next": "逐处看原图，核实无字缝标、金属铭牌、文字、条码、无字品牌图标、促销贴片和成叠吊牌。检测空白或不可用时仍须目检。"}
 
 
 def sheet_bundle(files, scope, work, rows=None, zones=()):
@@ -460,6 +460,13 @@ def main(argv=None):
         if errors:
             result["status"] = "partial" if rows else "error"
             result["next"] = "清单含不可用项，请先核查。未上传，不能将此批标为齐套。"
+        elif unique > 1:
+            import briefs
+            result.update(briefs.template(work, rows))
+            result["next"] = result["brief_help"]
+        elif unique == 1:
+            result["next"] = ("只含一种原片，先核对画面和用户意图。指定处理时，单张用 quick，同图多份用 cutout，"
+                              "明确主体、外物和标签。已生成图先 review 或 recover。")
         if args.marks:
             result["marks"] = mark_hints(rows, work)
         if args.no_sheets:

@@ -73,6 +73,224 @@ class Delivery(unittest.TestCase):
         delivery.combined(dest, rows, self.work, selections, manifest["sizes"], manifest["jpg"], True, None)
         return dest
 
+    def generated(self, name, color="#bd2135", **options):
+        return {**self.row(name, color), "standard": "clean", "full_review": True, **options}
+
+    def decide(self, manifest, *items, out=None):
+        path = self.root / "decisions.json"
+        path.write_text(json.dumps({"id": manifest["id"], "items": list(items)}))
+        return delivery.review(out or self.out, self.work, path)
+
+    def test_paid_batch_needs_an_individual_decision_for_each_unique_source(self):
+        rows = [self.generated("A.png", subject="围巾", remove="左侧黑包和金锁扣", keep="格纹和流苏"),
+                self.generated("B.png", "#2367ab"), self.generated("C.png", "#8e1290")]
+        manifest = self.build(rows, sizes=(256, 320))
+        self.assertEqual(delivery.review_status(self.out, self.work, manifest),
+                         {1: "pending", 2: "pending", 3: "pending"})
+        audit = delivery.audit(self.out, self.work, reviewed=True, pack=self.pack)
+        self.assertFalse(audit["delivery_ready"])
+        self.assertFalse(self.pack.exists())
+        result = delivery.review(self.out, self.work)
+        self.assertFalse(result["network"])
+        self.assertEqual(result["approved_ids"], [])
+        self.assertEqual(result["pending_ids"], [1, 2, 3])
+        template = json.loads(Path(result["template"]).read_bytes())
+        self.assertEqual(template["id"], manifest["id"])
+        self.assertEqual([r["status"] for r in template["items"]], ["pending"] * 3)
+        first = result["pending"][0]
+        self.assertEqual(first["subject"], rows[0]["subject"])
+        self.assertEqual(first["remove"], rows[0]["remove"])
+        self.assertEqual(first["keep"], rows[0]["keep"])
+        self.assertIn("320", Path(first["max_white"]).parts)
+        self.assertEqual(first["max_white_sha256"], sha(Path(first["max_white"]).read_bytes()))
+        result = self.decide(manifest, {"id": 1, "status": "reject", "reason": "左侧黑包和锁扣"},
+                             {"id": 2, "status": "pass"})
+        self.assertEqual(result["approved_ids"], [2])
+        self.assertEqual(result["rejected_ids"], [1])
+        self.assertEqual(result["pending_ids"], [3])
+        self.assertEqual(result["rejected"][0]["source"], rows[0]["path"])
+        self.assertEqual(result["rejected"][0]["source_sha256"], rows[0]["sha256"])
+        self.assertEqual(result["rejected"][0]["master_sha256"], rows[0]["master_sha256"])
+        result = self.decide(manifest, {"id": 3, "status": "pass"})
+        self.assertEqual(result["approved_ids"], [2, 3])
+        self.assertEqual(result["rejected"][0]["reason"], "左侧黑包和锁扣")
+        report = json.loads(Path(result["report"]).read_bytes())
+        self.assertEqual(report["rejected"], result["rejected"])
+        audit = delivery.audit(self.out, self.work, reviewed=True, pack=self.pack)
+        self.assertEqual(audit["rejected_ids"], [1])
+        self.assertFalse(audit["delivery_ready"])
+        self.assertFalse(self.pack.exists())
+
+    def test_opening_optional_review_keeps_pending_and_corrupt_decisions_block(self):
+        manifest = self.build([self.generated("orig.png")])
+        self.assertIsNone(delivery.review_status(self.out, self.work, manifest))
+        delivery.review(self.out, self.work)
+        self.assertFalse(delivery.audit(self.out, self.work, reviewed=True)["delivery_ready"])
+        decision = {"id": 1, "status": "pass"}
+        for doc, rows in (({"id": "another-job"}, [decision]), (manifest, [decision, decision]),
+                          (manifest, [{"id": True, "status": "pass"}]),
+                          (manifest, [{"id": 0, "status": "pass"}]),
+                          (manifest, [{"id": 2, "status": "pass"}]),
+                          (manifest, [{"id": 1, "status": "reject"}]),
+                          (manifest, [{"id": 1, "status": "yes"}])):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                self.decide(doc, *rows)
+        self.assertEqual(delivery.review_status(self.out, self.work, manifest), {1: "pending"})
+        self.decide(manifest, decision)
+        self.assertTrue(delivery.audit(self.out, self.work, reviewed=True)["delivery_ready"])
+        ledger = self.work / "deliveries" / (manifest["id"] + "-triage.json")
+        saved = ledger.read_bytes()
+        ledger.write_bytes(saved.replace(b'"pass"', b'"pending"'))
+        with self.assertRaises(ValueError):
+            delivery.review_status(self.out, self.work, manifest)
+        ledger.unlink()
+        with self.assertRaises(ValueError):
+            delivery.audit(self.out, self.work, reviewed=True, pack=self.pack)
+        self.assertFalse(self.pack.exists())
+
+    def test_tag_and_named_zones_both_require_actual_evidence_before_approval(self):
+        row = self.generated("scarf.png", remove="无字布标、金属铭牌", tag_check=True)
+        manifest = self.build([row])
+        yes = {"id": 1, "status": "pass"}
+        self.assertFalse(delivery.audit(self.out, self.work, reviewed=True)["delivery_ready"])
+        with self.assertRaises(ValueError):
+            self.decide(manifest, yes)
+        report = delivery.review(self.out, self.work)
+        self.assertTrue(report["pending"][0]["tag_check"])
+        zoom = self.zoom()
+        result = self.decide(manifest, yes)
+        self.assertEqual(result["approved_ids"], [1])
+        self.assertFalse(result["delivery_ready"])
+        zoom.unlink()
+        self.assertEqual(delivery.review_status(self.out, self.work, manifest), {1: "pending"})
+        self.assertFalse(delivery.audit(self.out, self.work, reviewed=True)["delivery_ready"])
+        with self.assertRaises(ValueError):
+            self.decide(manifest, yes)
+
+    def test_one_missing_image_does_not_force_its_sound_siblings_to_be_repeated(self):
+        rows = [self.generated("a.png"), self.generated("b.png", "#998755")]
+        manifest = self.build(rows)
+        (self.out / manifest["items"][0]["files"][0]["path"]).unlink()
+        result = self.decide(manifest, {"id": 2, "status": "pass"})
+        self.assertEqual(result["approved_ids"], [2])
+        self.assertEqual(result["pending_ids"], [1])
+        with self.assertRaises(ValueError):
+            self.decide(manifest, {"id": 1, "status": "pass"})
+        Path(rows[1]["path"]).write_bytes(b"tampered")
+        self.assertEqual(delivery.review_status(self.out, self.work, manifest),
+                         {1: "pending", 2: "pending"})
+
+    def test_combined_keeps_only_verified_passes_and_does_not_leak_the_rejected_candidate(self):
+        a, b = self.generated("a.png"), self.generated("b.png", "#625510")
+        manifest = self.build([a, b])
+        self.decide(manifest, {"id": 2, "status": "reject", "reason": "金属牌"},
+                    {"id": 1, "status": "pass"})
+        fixed = self.root / "fixed"
+        master = self.image("better.png", "#622210")
+        revised = {**b, "master": str(master), "master_sha256": sha(master.read_bytes())}
+        replacement = self.build([revised], fixed)
+        self.decide(replacement, {"id": 1, "status": "pass"}, out=fixed)
+        dest = self.combine([b, a], [self.out, fixed])
+        merged = delivery.load(dest, self.work)[1]
+        self.assertEqual(delivery.review_status(dest, self.work, merged), {1: "pass", 2: "pass"})
+        self.assertEqual(merged["items"][0]["master_sha256"], revised["master_sha256"])
+        result = delivery.audit(dest, self.work, reviewed=True, pack=self.pack)
+        self.assertTrue(result["delivery_ready"])
+        with zipfile.ZipFile(self.pack) as z:
+            self.assertEqual(sorted(z.namelist()), ["white/256/a.png", "white/256/b.png"])
+
+    def test_combine_cannot_relabel_rejected_as_pass_or_infer_an_unseen_pass(self):
+        a, b = self.generated("a.png"), self.generated("b.png", "#625510")
+        first = self.build([a])
+        self.decide(first, {"id": 1, "status": "reject", "reason": "布标"})
+        with self.assertRaises(ValueError):
+            self.combine([a], [self.out])
+        other, alt = self.root / "other", self.root / "alternate"
+        self.build([b], other)
+        copy = self.root / "same-bytes"
+        duplicate = self.build([a], copy)
+        with self.assertRaises(ValueError):
+            self.decide(duplicate, {"id": 1, "status": "pass"}, out=copy)
+        fixed = self.image("replacement.png", "#6c1e54")
+        version = self.build([dict(a, master=str(fixed), master_sha256=sha(fixed.read_bytes()))], alt)
+        self.decide(version, {"id": 1, "status": "pass"}, out=alt)
+        dest = self.root / "mixed"
+        delivery.start(dest)
+        choices = {}
+        for part in [alt, other]:
+            anchor, source_manifest = delivery.load(part, self.work)
+            for source, item in zip(anchor["sources"], source_manifest["items"]):
+                choices[source["path"]] = part, source, item
+        delivery.combined(dest, [b, a], self.work, choices, [256], False, True, None)
+        merged = delivery.load(dest, self.work)[1]
+        self.assertEqual(delivery.review_status(dest, self.work, merged), {1: "pending", 2: "pass"})
+        self.assertFalse(delivery.audit(dest, self.work, reviewed=True)["delivery_ready"])
+
+    def test_out_of_order_updates_do_not_reset_other_people_or_accept_an_old_rejection(self):
+        rows = [self.generated(f"{i}.png", f"#{i+24:02x}4466") for i in range(4)]
+        manifest = self.build(rows)
+        initial = delivery.review(self.out, self.work)
+        template = Path(initial["template"])
+        self.assertIn(self.work, Path(initial["report"]).parents)
+        self.assertNotIn(str(self.raw), template.read_text())
+        updates = []
+        for i in range(len(rows)):
+            form = json.loads(template.read_bytes())
+            form["items"][i]["status"] = "pass"
+            update = self.root / f"review-{i}.json"
+            update.write_text(json.dumps(form))
+            updates.append(update)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            reports = list(pool.map(lambda path: delivery.review(self.out, self.work, path), updates))
+        self.assertEqual(max(len(r["approved_ids"]) for r in reports), 4)
+        self.assertTrue(delivery.audit(self.out, self.work, reviewed=True)["delivery_ready"])
+        self.decide(manifest, {"id": 2, "status": "reject", "reason": "左上角白色外套"})
+        with self.assertRaises(ValueError):
+            self.decide(manifest, {"id": 2, "status": "pass"})
+        result = delivery.review(self.out, self.work, updates[0])
+        self.assertEqual(result["approved_ids"], [1, 3, 4])
+        self.assertEqual(result["rejected_ids"], [2])
+        self.assertFalse(delivery.audit(self.out, self.work, reviewed=True)["delivery_ready"])
+
+    def test_grouped_updates_bind_to_batch_proof_and_do_not_trust_a_modified_report(self):
+        rows = [self.generated("A.png"), self.generated("B.png", "#318050")]
+        manifest = self.build(rows)
+        yes = {"id": 1, "status": "pass"}
+        report = self.decide(manifest, yes, {"id": 2, "status": "reject", "reason": "左侧黑包"})
+        Path(report["report"]).write_bytes(b'{"approved_ids":[1,2]}')
+        result = delivery.review(self.out, self.work)
+        self.assertEqual(result["rejected_ids"], [2])
+        self.assertNotEqual(report["report"], result["report"])
+        (self.out / "review/compare-0001.jpg").write_bytes(b"replacement")
+        checked = delivery.review_status(self.out, self.work, manifest)
+        self.assertEqual(checked, {1: "pending", 2: "reject"})
+        with self.assertRaises(ValueError):
+            self.decide(manifest, yes)
+
+    def test_required_zone_cannot_be_substituted_with_an_unrelated_closeup(self):
+        row = self.generated("scarf.png", tag_check=True, zones=["right"], width=200, height=180)
+        manifest = self.build([row])
+        self.zoom("20,65,25,20")
+        yes = {"id": 1, "status": "pass"}
+        with self.assertRaises(ValueError):
+            self.decide(manifest, yes)
+        self.zoom("145,65,20,20")
+        self.assertEqual(self.decide(manifest, yes)["status"], "review_complete")
+        self.assertTrue(delivery.audit(self.out, self.work, reviewed=True)["delivery_ready"])
+
+    def test_all_rejections_returned_even_beyond_audit_preview_limit(self):
+        rows = [self.generated(f"{i}.png", f"#{i+24:02x}4455") for i in range(52)]
+        rows[-1]["tag_check"] = True
+        manifest = self.build(rows)
+        updates = [{"id": i, "status": "reject", "reason": "上方沙发边"} for i in range(1, 52)]
+        result = self.decide(manifest, *updates)
+        self.assertEqual(len(result["rejected"]), 51)
+        self.assertEqual(result["pending_ids"], [52])
+        self.assertEqual(result["rejected"][-1]["source"], rows[50]["path"])
+        with self.assertRaises(ValueError):
+            self.decide(manifest, {"id": 52, "status": "pass"})
+        self.assertFalse(delivery.audit(self.out, self.work, reviewed=True)["delivery_ready"])
+
     def test_two_regions_are_checked_and_repeat_requests_are_idempotent(self):
         row = self.row()
         self.build([row], sizes=(256, 320))
@@ -207,7 +425,9 @@ class Delivery(unittest.TestCase):
 
     def test_originals_keep_distinct_extensions_for_same_stem_in_build_and_combine(self):
         rows = [self.row("A/冬.款.PNG", kind="white"), self.row("A/冬.款.jpg", "#436dc2", kind="white")]
-        self.build(rows)
+        manifest = self.build(rows)
+        self.assertFalse(delivery.audit(self.out, self.work, reviewed=True)["delivery_ready"])
+        self.decide(manifest, {"id": 1, "status": "pass"}, {"id": 2, "status": "pass"})
         dest = self.combine(rows, [self.out])
         for out in (self.out, dest):
             for r in rows:

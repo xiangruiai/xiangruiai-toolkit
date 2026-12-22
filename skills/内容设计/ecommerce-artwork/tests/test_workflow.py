@@ -255,11 +255,17 @@ class Workflow(unittest.TestCase):
                 post.assert_not_called()
 
     def test_direct_concurrent_jobs_keep_visual_review_and_exact_positions(self):
-        files = [self.image(f"{i}.png", background=(71 + 5*i, 60, 50)) for i in range(4)]
+        files = [self.image(f"{i}.png", background=(71 + 5*i, 60, 50)) for i in range(5)]
+        scan = self.cli("inspect", "--input", *files)
+        brief = self.root / "scope.json"
+        brief.write_text(json.dumps({"inventory": scan["inventory_id"], "groups": [
+            {"ids": [1, 2, 3, 4, 5], "subject": "mug", "keep": "handle",
+             "remove": ["props on the desk"], "tags": []}]}), "utf8")
         gate = threading.Barrier(4, timeout=15)
 
         def respond(req, timeout=None):
-            gate.wait()
+            if post.call_count > 1:  # the pilot is submitted alone
+                gate.wait()
             body = json.loads(req.data)
             raw = base64.b64decode(body["image"].split(",", 1)[1])
             color = Image.open(io.BytesIO(raw)).getpixel((0, 0))
@@ -270,9 +276,20 @@ class Workflow(unittest.TestCase):
 
         with patch.object(arkgen.urllib.request, "urlopen", side_effect=respond) as post:
             r = self.cli("cutout", "--direct", "--input", *files, "--out", self.out,
-                         "--sizes", 256, "--max-cost-cny", ".48")
-            self.assertEqual((post.call_count, r["requests"], r["new_cost_cny"]), (4, 4, .48))
-            self.assertFalse(r["delivery_ready"])
+                         "--sizes", 256, "--max-cost-cny", ".60", "--brief", brief)
+            self.assertEqual((post.call_count, r["requests"], r["new_cost_cny"]), (1, 1, .12))
+            for count in (1, 4):
+                self.assertFalse(r["delivery_ready"])
+                path = Path(r["review"]["template"])
+                data = json.loads(path.read_bytes())
+                self.assertEqual(len(data["items"]), count)
+                for row in data["items"]:
+                    row["status"] = "pass"
+                path.write_text(json.dumps(data), "utf8")
+                r = self.cli("advance", "--batch", r["batch"], "--decisions", path)
+                if count == 1:
+                    self.assertEqual((post.call_count, r["requests"], r["new_cost_cny"]), (5, 4, .48))
+            self.assertTrue(r["delivery_ready"])
         self.assertEqual({f.name for f in files}, {s.name for s in (self.out / "white" / "256").iterdir()})
         self.assertTrue(self.cli("audit", "--out", self.out, "--reviewed")["delivery_ready"])
 
@@ -290,10 +307,10 @@ class Workflow(unittest.TestCase):
             self.assertFalse(check["delivery_ready"])
             self.assertEqual(check["detail_needed"], [1])
 
-    def test_direct_scarf_one_call_then_full_size_review_and_local_reuse(self):
+    def test_direct_scarf_one_call_then_tag_review_and_local_reuse(self):
         raw = self.image("围巾格纹.png", background="tan")
         args = ["--input", raw, "--issue", "tag", "--fringe", "multicolour fringe",
-                "--keep", "原片无字缝标和黑色流苏", "--sizes", 256]
+                "--keep", "深色格纹和黑色流苏", "--sizes", 256]
         with patch.object(arkgen.urllib.request, "urlopen", side_effect=self.respond) as post, \
                 patch.object(arkgen, "_quote", side_effect=AssertionError("unnecessary estimate round trip")):
             done = self.cli("美化", "--direct", *args, "--out", self.out)
@@ -305,11 +322,13 @@ class Workflow(unittest.TestCase):
             self.assertGreaterEqual(done["timing_s"]["total"], done["timing_s"]["generation"])
             self.assertGreaterEqual(done["timing_s"]["export"], 0)
             self.assertTrue(Path(done["results"]["comparison"]).is_file())
-            self.assertEqual(done["results"]["detail_required"], 0)
+            self.assertEqual(done["results"]["detail_required"], 1)
             item = json.loads(Path(done["results"]["manifest"]).read_bytes())["items"][0]
-            self.assertEqual(item["keep"], "原片无字缝标和黑色流苏")
+            self.assertEqual(item["keep"], "深色格纹和黑色流苏")
             self.assertNotIn("compare_to_original", item["reasons"])
-            self.assertFalse(self.cli("audit", "--out", self.out)["delivery_ready"])
+            self.assertFalse(self.cli("audit", "--out", self.out, "--reviewed", expected=2)["delivery_ready"])
+            self.cli("detail", "--out", self.out, "--id", 1, "--source-box", "45,80,30,30",
+                     "--box", "40,79,30,30")
             self.assertTrue(self.cli("audit", "--out", self.out, "--reviewed")["delivery_ready"])
             master = next(recognize.home_ok().glob("requests/*/generated/*.png"))
             alias = self.root / "preview.png"
@@ -508,7 +527,7 @@ class Workflow(unittest.TestCase):
                 q = self.cmd("quote", "--input", src, "--issue", issue, "--subject", name)
                 self.assertEqual(q["estimate"]["total_cny"], .12)
                 self.assertIn("text-free emblems", q["prompt"])
-                self.assertIn("Keep sewn labels", q["prompt"])
+                self.assertIn("Remove sewn labels", q["prompt"])
                 self.assertIn(name, q["prompt"])
                 self.assertFalse(q["network"])
             preserve = self.cmd("quote", "--input", src, "--standard", "preserve", "--issue", "text")
@@ -595,7 +614,11 @@ class Workflow(unittest.TestCase):
         raw = src.read_bytes()
         shutil.copyfile(src, self.raw / "同款.png")
         self.image("透明.png", color="#483b95")
-        args = ["--folder", self.raw, "--out", self.out, "--sizes", "256,320", "--keep", "把手、金线"]
+        inventory = self.cli("inspect", "--folder", self.raw)
+        brief = self.root / "mixed.json"
+        brief.write_text(json.dumps({"inventory": inventory["inventory_id"], "groups": [
+            {"ids": [1, 2, 3], "subject": "cup", "keep": "把手、金线", "remove": [], "tags": []}]}), "utf8")
+        args = ["--folder", self.raw, "--out", self.out, "--sizes", "256,320", "--brief", brief]
         quote = self.cmd("quote", *args)
         self.assertEqual((quote["requested"], quote["unique_images"], quote["to_generate"]), (3, 2, 1))
         self.assertEqual(quote["same_batch_duplicates"], 1)
@@ -611,16 +634,25 @@ class Workflow(unittest.TestCase):
             post.assert_not_called()
             done = self.cmd("cutout", *args, *auth)
             self.assertEqual(done["new_cost_cny"], .12)
-            self.assertEqual(done["status"], "ready_for_review", done)
-            self.assertFalse(done["delivery_ready"])
+            for n in (2, 1):
+                self.assertEqual(done["status"], "batch_review", done)
+                self.assertFalse(done["delivery_ready"])
+                path = Path(done["review"]["template"])
+                data = json.loads(path.read_bytes())
+                self.assertEqual(len(data["items"]), n)
+                for row in data["items"]:
+                    row["status"] = "pass"
+                path.write_text(json.dumps(data), "utf8")
+                done = self.cmd("advance", "--batch", done["batch"], "--decisions", path)
+            self.assertTrue(done["delivery_ready"])
             self.assertEqual(src.read_bytes(), raw)
             manifest = json.loads((self.out / "manifest.json").read_bytes())
             self.assertEqual(len(manifest["items"]), 3)
             self.assertEqual(set(manifest["items"][0]["checks"]), {"256", "320"})
             self.assertIn("把手", manifest["items"][0]["keep"])
-            q = self.cmd("quote", "--folder", self.raw, "--keep", "把手、金线")
+            q = self.cmd("quote", "--folder", self.raw, "--brief", brief)
             self.assertEqual(q["estimate"]["total_cny"], 0)
-            rerun = self.cmd("cutout", "--input", src, "--sizes", 300, "--keep", "把手、金线")
+            rerun = self.cmd("cutout", "--input", src, "--sizes", 300, "--subject", "cup", "--keep", "把手、金线")
             self.assertEqual(rerun["reused"], 1)
             self.assertEqual(rerun["new_cost_cny"], 0)
             self.assertFalse(rerun["network"])
@@ -675,6 +707,17 @@ class Workflow(unittest.TestCase):
             self.assertTrue(Path(r["results"]["first"]["transparent"]).is_file())
             post.assert_called_once()
 
+    def approve_synthetic_items(self, folder, ids):
+        response = self.cli("review", "--out", folder)
+        self.assertEqual(response["pending_ids"], list(ids))
+        file = Path(response["template"])
+        data = json.loads(file.read_bytes())
+        for item in data["items"]:
+            item["status"] = "pass"
+        file.write_text(json.dumps(data), "utf8")
+        ready = self.cli("review", "--out", folder, "--decisions", file)
+        self.assertEqual(ready["approved_ids"], list(ids))
+
     def test_local_default_batch_includes_originals_but_customer_zip_does_not(self):
         for sub in ("A", "B"):
             self.image(sub + "/同款.PNG", count=2)
@@ -688,7 +731,9 @@ class Workflow(unittest.TestCase):
         pack = self.root / "成品.zip"
         no = self.cli("audit", "--out", self.out, "--pack", pack, expected=2)
         self.assertFalse(no["delivery_ready"])
+        self.cli("audit", "--out", self.out, "--reviewed", "--pack", pack, expected=2)
         self.assertFalse(pack.exists())
+        self.approve_synthetic_items(self.out, range(1, 5))
         doc = self.cli("audit", "--out", self.out, "--reviewed", "--pack", pack)
         self.assertTrue(doc["zip_checked"])
         with zipfile.ZipFile(pack) as z:
@@ -784,6 +829,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(combined["total"], 2)
         self.assertEqual(combined["detail_needed_total"], 0)
         self.assertFalse(combined["delivery_ready"])
+        self.assertFalse(self.cmd("audit", "--out", together, "--reviewed")["delivery_ready"])
+        self.approve_synthetic_items(together, [1, 2])
         self.assertTrue(self.cmd("audit", "--out", together, "--reviewed")["delivery_ready"])
         self.assertEqual((together / "originals/A/原图.png").read_bytes(), src.read_bytes())
         (self.root / "edited.png").write_bytes(b"truncated")

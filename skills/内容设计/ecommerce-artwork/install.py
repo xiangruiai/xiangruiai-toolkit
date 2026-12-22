@@ -20,6 +20,7 @@ FILES = [
     "requirements.txt",
     "agents/openai.yaml",
     "references/commands.md",
+    "references/batches.md",
     "references/quality.md",
     "references/generation.md",
     "scripts/ecommerce.py",
@@ -32,6 +33,9 @@ FILES = [
     "scripts/pictures.py",
     "scripts/regions.py",
     "scripts/workflow.py",
+    "scripts/briefs.py",
+    "scripts/batches.py",
+    "scripts/triage.py",
     "scripts/classify.swift",
     "tests/test_skill.py",
     "tests/test_arkgen.py",
@@ -40,6 +44,7 @@ FILES = [
     "tests/test_intake.py",
     "tests/test_delivery.py",
     "tests/test_workflow.py",
+    "tests/test_batches.py",
 ]
 
 

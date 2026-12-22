@@ -13,7 +13,7 @@ import credentials
 import regions
 import recognize
 
-VERSION = "4.3.0"
+VERSION = "4.4.0"
 NAME = "ecommerce-artwork"
 BEAUTIFY_ALIASES = ("beautify", "美化", "美美化", "抠图")
 LIBS = {"PIL": "Pillow>=10", "numpy": "numpy>=1.24", "scipy": "scipy>=1.10"}
@@ -71,7 +71,7 @@ def use_installed_runtime():
     candidate = Path.home() / ".workbuddy/binaries/python/envs/default/bin/python3"
     if (not candidate.is_file() or not os.access(candidate, os.X_OK)
             or str(candidate) == sys.executable
-            or dependencies(review=sys.argv[1:2] in (["audit"], ["detail"]))["ready"]):
+            or dependencies(review=sys.argv[1:2] in (["audit"], ["detail"], ["review"]))["ready"]):
         return
     env = dict(os.environ, ECOMMERCE_ARTWORK_NO_FALLBACK="1")
     env.pop("PYTHONPATH", None)
@@ -100,6 +100,8 @@ def setup(skip=False):
                     "scripts": "scripts/arkgen.py", "billed": True},
         "quote_required_before_charge": False, "quote_policy": "on_request",
         "single_image_command": "quick --direct",
+        "batch_command": "inspect → cutout --brief → review → advance",
+        "batch_pilot_per_group": 1, "remove_whole_labels": True,
         "direct_processing": "普通单图用 quick --direct。需要时向火山方舟发送指定图片并计费，安装和询价不上传。",
         "network": False, "images_sent": 0, "new_cost_cny": "0.00",
         "key_prompt": "skipped" if skip else "not_requested", "next": next_step,
@@ -196,12 +198,13 @@ def parser():
     quantity = cmd.add_mutually_exclusive_group()
     quantity.add_argument("--pair", action="store_const", dest="count", const=2)
     quantity.add_argument("--count", action=Once, type=int)
+    cmd.add_argument("--subject", help="实际售卖的商品名称与件数")
     cmd.add_argument("--keep", default="")
     cmd.add_argument("--remove")
     cmd.add_argument("--fringe")
     cmd.set_defaults(desktop=None, folder=None, desktop_folder=None, inventory=None, recursive=False,
                      view="original", standard="clean", size=arkgen.DEFAULT_SIZE, model=arkgen.DEFAULT_MODEL,
-                     subject=None, zones=None, reference=None, compare=False, occluded=False, extra=None, label=None,
+                     zones=None, reference=None, compare=False, occluded=False, extra=None, label=None,
                      transparent=False, white_only=True, jpg=False, originals=False, sizes="1088,1600",
                      workers=arkgen.DEFAULT_CONCURRENCY, expect=None, confirmed=False)
 
@@ -226,6 +229,8 @@ def parser():
         if name == "local":
             cmd.add_argument("--candidate", nargs="+", type=Path, help="既有修图候选，与输入一一对应，仅本地验收")
         if name in ("cutout", "quote"):
+            cmd.add_argument("--brief", type=Path, action=Once, help="与 inspect 编号绑定的商品、外物、标签和验样分组")
+            cmd.add_argument("--repair-from", type=Path, action=Once, help="仅用户明确要求重做的已拒收原片，传原复核目录")
             models = cmd.add_mutually_exclusive_group()
             models.add_argument("--model", default=arkgen.DEFAULT_MODEL, help="默认使用 flash，可明确选择 5.5")
             models.add_argument("--compare", action="store_true", help="仅明确要求对比时，同一张图两个模型各生成一次")
@@ -278,6 +283,23 @@ def parser():
     cmd.add_argument("--from", dest="parts", type=Path, nargs="+", required=True)
     cmd.add_argument("--out", type=Path, required=True)
     cmd.add_argument("--no-originals", dest="originals", action="store_false")
+    cmd = action("recover", "从本机历史回执找回已有候选。仅本地核验，不上传。")
+    data = cmd.add_mutually_exclusive_group(required=True)
+    data.add_argument("--input", nargs="+", metavar="FILE")
+    data.add_argument("--folder", metavar="DIR")
+    cmd.set_defaults(desktop=None, desktop_folder=None)
+    cmd.add_argument("--recursive", action="store_true")
+    cmd.add_argument("--out", type=Path, required=True)
+    cmd.add_argument("--sizes", default="1088,1600")
+    cmd = action("review", "分拣已有成品，逐项记录通过、待查、拒收。不提交图片。")
+    cmd.add_argument("--out", type=Path, required=True, action=Once)
+    cmd.add_argument("--decisions", type=Path, action=Once)
+    cmd = action("batch-status", "查本机批次进度和复核文件。不启动下一轮，不上传。")
+    cmd.add_argument("--batch", required=True, action=Once)
+    cmd = action("advance", "核实当前批次逐项目检通过，才按原范围继续下一组。会按原计划计费。")
+    cmd.add_argument("--batch", required=True, action=Once)
+    cmd.add_argument("--decisions", type=Path, required=True, action=Once,
+                     help="看过本轮候选后填写的 review 模板，必须对应当前阶段")
     cmd = action("detail", "留存原片与白底细节 6–8 倍对照，只用于复核")
     cmd.add_argument("--out", type=Path, required=True)
     cmd.add_argument("--id", type=int, required=True)
@@ -303,7 +325,7 @@ def run(args, parameters=()):
         return setup(args.skip_key_check)
     if args.action == "auth":
         return ark_auth(args)
-    if not dependencies(review=args.action in ("audit", "detail"))["ready"]:
+    if not dependencies(review=args.action in ("audit", "detail", "review"))["ready"]:
         return {**setup(skip=True), "status": "dependencies_missing"}
     import workflow
     import delivery
@@ -311,6 +333,17 @@ def run(args, parameters=()):
     work = recognize.home_ok()
     if args.action == "audit":
         return delivery.audit(args.out, work, args.reviewed, args.pack, args.include_originals, args.marks)
+    if args.action == "review":
+        return delivery.review(args.out, work, args.decisions)
+    if args.action == "batch-status":
+        import batches
+        return batches.status(args.batch, work)
+    if args.action == "advance":
+        import batches
+        return batches.advance(args.batch, args.decisions, work)
+    if args.action == "recover":
+        import batches
+        return batches.recover(args, work)
     if args.action == "detail":
         return delivery.detail(args, work)
     if args.action == "combine":
@@ -352,7 +385,7 @@ def main(argv=None):
     if result.get("ready") is False:
         return 1
     if result.get("ok") is False or result.get("status") in {
-            "error", "partial", "needs_recovery", "needs_confirmation", "needs_review", "needs_key"}:
+            "error", "partial", "batch_paused", "needs_recovery", "needs_confirmation", "needs_review", "needs_key"}:
         return 2
     if args.action == "audit" and args.reviewed and not result.get("delivery_ready"):
         return 2

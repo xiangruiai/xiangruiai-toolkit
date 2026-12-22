@@ -106,6 +106,9 @@ def open_ledger(readonly=False):
                         attempts INTEGER NOT NULL, estimate REAL NOT NULL,
                         receipt TEXT NOT NULL, resolution TEXT
                     );
+                    CREATE TABLE IF NOT EXISTS review_batches (
+                        id TEXT PRIMARY KEY, data TEXT NOT NULL
+                    );
                     CREATE INDEX IF NOT EXISTS by_action ON requests(action, state);
                     CREATE INDEX IF NOT EXISTS by_target ON requests(target, state);
                     CREATE INDEX IF NOT EXISTS by_state ON requests(state);
@@ -148,6 +151,40 @@ class Ledger:
             params += (target,)
         for (receipt,) in self.db.execute(sql + " ORDER BY rowid DESC", params):
             yield json.loads(receipt)
+
+    def save_batch(self, data, *, first=False):
+        raw = json.dumps(data, ensure_ascii=False, allow_nan=False)
+        with self.lock, self.db:
+            if first:
+                self.db.execute("INSERT INTO review_batches VALUES (?,?)", (data["id"], raw))
+            elif self.db.execute("UPDATE review_batches SET data=? WHERE id=?", (raw, data["id"])).rowcount != 1:
+                raise ArkError("找不到本次分批处理记录。")
+
+    def load_batch(self, batch_id):
+        row = self.db.execute("SELECT data FROM review_batches WHERE id=?", (batch_id,)).fetchone()
+        if not row:
+            raise ArkError("找不到本机批次，请核实编号和原处理设备。")
+        data = json.loads(row[0])
+        if not isinstance(data, dict) or data.get("id") != batch_id:
+            raise ArkError("本机批次记录异常。")
+        return data
+
+    def prior_sources(self, wanted):
+        """Use the primary photo, not prompt or output name, across upgrades.
+
+        Legacy receipts keep hashes inside JSON. Check normalized upload hashes
+        too. A matching reference in slot 2 is not a purchase of that product.
+        """
+        if not wanted:
+            return
+        sql = ("SELECT state, receipt FROM requests WHERE state IN ('done','pending','billed') "
+               "ORDER BY rowid DESC")
+        for state, raw in self.db.execute(sql):
+            record = json.loads(raw)
+            source = (record.get("input_sha256") or [None])[0]
+            sent = (record.get("upload_sha256") or [None])[0]
+            if source in wanted or sent in wanted:
+                yield source, sent, state, record
 
     def pending(self):
         rows = self.db.execute(
