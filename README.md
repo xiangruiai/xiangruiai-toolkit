@@ -63,7 +63,7 @@ xiangruiai-toolkit/
     │   ├── im-digest/                   小时情报 · 跨微信与飞书的个人行动摘要（一天多档）
     │   └── group-activity-base/         微信群活跃度 → 飞书多维表格 + 仪表盘
     ├── 内容设计/
-    │   ├── ecommerce-artwork/           电商美工（Seedream 5.5 生成式重绘：零文字、去挂牌、纯白底、批量精修，独立 MIT）
+    │   ├── ecommerce-artwork/           电商美工（Seedream 5.5 与 5.0 Flash，商品白底、去品牌与批量验收，独立 MIT）
     │   ├── xiangrui-video/               知识科普视频全自动产线（主题/链接 → 成片）
     │   ├── wechat-editorial/             公众号排版 v3 · md 一键转可粘贴 HTML
     │   ├── group-daily/                 微信群杂志风日报
@@ -221,16 +221,16 @@ codex plugin add xiangrui-taskboard@vantasma-codex
 
 | Skill | 用途 | 详情 |
 |---|---|---|
-| `ecommerce-artwork` | **电商美工**　全品类商品图生成式重绘：零文字/去挂牌/毛边灰影清理，纯白底、对齐回规格、批量验收；首选 Seedream 5.5（1600×1600 约 0.18 元/张，先报价确认）或平台内置工具，支持批量计划与断点续跑。独立 MIT，允许商用 | [安装与用法](skills/内容设计/ecommerce-artwork/README.md) |
+| `ecommerce-artwork` | **电商美工**　全品类抠图、去字、去品牌标识与吊牌。可处理桌面文件和整批目录。复用合格底稿，在线只用 Seedream 5.5 或 5.0 Flash，每次收费先报人民币并确认。独立 MIT，允许商用 | [安装与用法](skills/内容设计/ecommerce-artwork/README.md) |
 | `xiangrui-video` | **知识视频产线**：丢一个主题或公众号链接 → 60-90s 竖屏知识科普成片（配音/字幕/CSS动画逐帧录制/封面全自动），品牌框架可换皮 | [README](skills/内容设计/xiangrui-video/README.md) |
 | `wechat-editorial` | **公众号排版 v3**：Markdown / Obsidian 一键转可粘贴的公众号 HTML，支持 base64 图片、翠绿卡片风、品牌动态尾卡和自动合规校验 | [README](skills/内容设计/wechat-editorial/README.md) |
 | `group-daily` | **群日报**：一个微信群一天的聊天 → 杂志风 HTML + PNG（依赖 [vchat CLI](cli/vchat)） | [README](skills/内容设计/group-daily/README.md) |
 | `group-daily-newspaper` | **群报**：微信群一天聊天 → 人民日报式 A3 报纸版，AI 自适应 2/4/6 版、每版精确等高、可印刷彩打（依赖 [vchat CLI](cli/vchat)） | [README](skills/内容设计/group-daily-newspaper/README.md) |
 | `ming-li` | **祥瑞命理**：八字四家合一 + 紫微 + 六爻 → 新中式古典风 HTML 卷轴 + PNG 长图 | [README](skills/内容设计/ming-li/README.md) |
 
-把下面这段发给本机 Agent，安装电商美工。先本地去重识别，报“唯一图张数 × 0.18 元”等我确认后再调用生成。
+把下面这段发给本机 Agent 安装电商美工。装好后附图说“抠图”，也可以说“把桌面秋冬新品文件夹里的商品做成 1600 方图”。
 
-> 请从 https://github.com/xiangruiai/xiangruiai-toolkit 只安装 skills/内容设计/ecommerce-artwork 的「电商美工」。完成自检，按它的 README 配置火山方舟 API Key（环境变量 ARK_API_KEY 或本机 ~/.workbuddy/credentials/ark.json，不要把 Key 写进技能目录）。先本地 0 费用识别、去重，列出需要处理的唯一图并报价，我确认后再用 Seedream 5.5（scripts/arkgen.py）批量生成式重绘，再用 finalize 对齐、纯白归一，并按 6–8x 验收。
+> 请从 https://github.com/xiangruiai/xiangruiai-toolkit 的 main 分支只安装 `skills/内容设计/ecommerce-artwork`「电商美工」。先检查本机环境，升级前备份旧版。安装后自检，告诉我版本和当前 Agent 能否识别它。缺少火山方舟 API Key 时，请打开本机隐藏输入框提醒我填写，不要让我把密钥发进聊天。以后说“抠图”就按全品类规则处理，在线只用 Seedream 5.5 或 5.0 Flash。每次收费前先报人民币总价，等我确认。现在只安装和自检，不上传图片。
 
 ### 📊 数据抓取
 

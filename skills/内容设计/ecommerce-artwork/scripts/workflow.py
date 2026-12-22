@@ -1,0 +1,523 @@
+"""Tie the selected sources, paid requests and review candidates to the same roster."""
+
+from collections import Counter
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+
+import delivery
+import arkgen
+from pictures import atomic, describe, digest, image_bytes, save_json, scan, secure_bytes, sha
+import recognize
+import regions
+
+
+def _alternate(work):
+    # Managed installations used to store reviewed masters separately.
+    if os.environ.get("ECOMMERCE_ARTWORK_HOME") or work != recognize.home_ok():
+        return None
+    skill = Path(__file__).resolve().parents[1]
+    managed = skill.parent.parent / ".runtime" / "skills" / skill.name / "workspace"
+    if (skill.parent.name == "skills" and managed != work and managed.is_dir()
+            and not managed.is_symlink()):
+        return managed
+    return None
+
+
+def approved(work, raw, standard=None):
+    """Only explicit, content-bound, same-size reviewed foregrounds are reusable."""
+    places = [work]
+    managed = _alternate(work)
+    if managed:
+        places.append(managed)
+    for base in places:
+        folder = base / "reviewed" / raw["sha256"]
+        info = folder / "source.json"
+        if not folder.exists():
+            continue
+        if folder.is_symlink() or info.is_symlink() or not info.is_file():
+            raise ValueError("复核记录不完整，未发起新请求。")
+        meta = json.loads(info.read_bytes())
+        if standard is not None and meta.get("standard", "preserve") != standard:
+            continue
+        master = folder / "master.png"
+        details = describe(master)
+        angle = meta.get("angle")
+        if (raw["sha256"] != meta.get("source_sha256") or details["sha256"] != meta.get("sha256")
+                or not details["alpha"] or details["empty_alpha"]
+                or (raw["width"], raw["height"]) != (details["width"], details["height"])
+                or not isinstance(angle, (int, float)) or not math.isfinite(angle) or abs(angle) > 180):
+            raise ValueError("已复核底稿与原片不符，暂停以免重复收费。")
+        return master, angle
+    return None
+
+
+def remember(args, work):
+    if not args.reviewed:
+        raise ValueError("请先对照原图逐项检查，只登记确认无误的透明稿。")
+    src = describe(args.input)
+    master = describe(args.master)
+    if (master["format"] != "PNG" or not master["alpha"] or master["empty_alpha"]
+            or not math.isfinite(args.angle) or abs(args.angle) > 180
+            or (src["width"], src["height"]) != (master["width"], master["height"])):
+        raise ValueError("需要同尺寸、同坐标且主体可见的透明 PNG 与有效角度。")
+    record = {"source_sha256": src["sha256"], "sha256": master["sha256"], "angle": args.angle,
+              "standard": args.standard}
+    dest = work / "reviewed" / src["sha256"]
+    prior = approved(work, src)
+    if prior:
+        if sha(secure_bytes(prior[0])) != record["sha256"] or prior[1] != args.angle:
+            raise ValueError("这张原图已经绑定另一版底稿，未覆盖。")
+    else:
+        data = secure_bytes(args.master, record["sha256"])
+        dest.mkdir(mode=0o700, exist_ok=False, parents=True)
+        atomic(dest / "master.png", data)
+        save_json(dest / "source.json", record)
+        approved(work, src)
+    return {"status": "remembered", "network": False, "images_sent": 0, "new_cost_cny": "0.00"}
+
+
+def sizes_for(args):
+    from finalize import parse_sizes
+    sizes = parse_sizes(args.sizes)
+    if not sizes or len(sizes) > 8:
+        raise ValueError("请指定 1 至 8 个目标尺寸。")
+    return sizes
+
+
+def destination(args, first, scope, private):
+    if args.out:
+        return delivery.reserve(args.out, scope, private)
+    path = scope or Path(first)
+    index = 1
+    while True:
+        suffix = "" if index == 1 else f"-{index}"
+        base = (path.name if scope else path.stem) + "-美工结果" + suffix
+        target = path.parent / base
+        if not target.exists() and not target.is_symlink():
+            return delivery.reserve(target, scope, private)
+        index += 1
+
+
+def _inventory(args, rows):
+    path = getattr(args, "inventory", None)
+    if path is None:
+        return
+    path = path.expanduser()
+    if not path.is_file() or path.is_symlink() or path.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("预检清单不可用。")
+    data = json.loads(path.read_bytes())
+    if (not isinstance(data, dict) or data.get("errors") != [] or not data.get("items")
+            or path.stem != digest([data["items"], []]) or data["items"] != rows):
+        raise ValueError("相对初次预检存在缺图、新增、路径或内容变动。请核对原片，未提交。")
+
+
+def _output_options(args, rows):
+    if args.count is not None and args.count < 1:
+        raise ValueError("商品件数必须为正整数。")
+    include = args.originals if args.originals is not None else len(rows) > 1
+    source_scope = None
+    if getattr(args, "folder", None) or getattr(args, "desktop_folder", None):
+        root = Path(rows[0]["path"]).parents[len(Path(rows[0]["name"]).parts) - 1]
+        source_scope = {"folder": str(root), "recursive": args.recursive}
+    return dict(sizes=sizes_for(args), jpg=args.jpg, originals=include,
+                white_only=args.white_only, count=args.count, keep=args.keep, source_scope=source_scope)
+
+
+def _space(out, rows, options):
+    # Reject requests that cannot even fit the originals the user requested.
+    parent = next(p for p in out.parents if p.is_dir())
+    minimum = sum(r["bytes"] for r in rows) if options["originals"] else 0
+    if shutil.disk_usage(parent).free <= minimum:
+        raise ValueError("当前磁盘余量不足以保存选择的原图副本。")
+
+
+def _open_target(out, rows, options):
+    for row in rows:
+        delivery.validate_source(row)
+    _space(out, rows, options)
+    delivery.start(out)
+
+
+def _finish(rows, out, work, opts, base):
+    try:
+        results = delivery.build(out, rows, work, **opts)
+    except (OSError, ValueError) as exc:
+        return {**base, "out": str(out), "status": "partial", "delivery_ready": False,
+                "error": str(exc) if isinstance(exc, ValueError) else "导出失败，请检查空间或权限。",
+                "next": "保留原回执，核对后只补本地导出。"}
+    return {**base, "status": "ready_for_review" if results["complete"] else "partial",
+            "delivery_ready": False, "results": results,
+            "next": "查看对照页和逐图清单，检查原始分辨率细节，复核后以 audit 校验。"
+                    if results["complete"] else "有缺件或预筛失败，检查 issues.csv。未打包。"}
+
+
+def combine(args, work):
+    files, scope, excluded = recognize.gather(args, work)
+    rows, errors = scan(files, scope)
+    if errors or excluded:
+        raise ValueError("原图目录含无法读取的项目，请先核实。未合并。")
+    _inventory(args, rows)
+    target = delivery.reserve(args.out, scope, work.parent)
+    wanted = {row["path"]: row["sha256"] for row in rows}
+    selected, sizes, jpg = {}, None, None
+    for part in args.parts:
+        part = part.expanduser().resolve()
+        if part in target.parents or target in part.parents:
+            raise ValueError("请将合并结果单独存放。")
+        anchor, manifest = delivery.load(part, work)
+        if sizes is None:
+            sizes, jpg = manifest["sizes"], manifest["jpg"]
+        if sizes != manifest["sizes"] or jpg != manifest["jpg"]:
+            raise ValueError("各组交付规格不一致，请按相同尺寸和格式本地导出。")
+        for source, item in zip(anchor["sources"], manifest["items"]):
+            name = source["path"]
+            if wanted.get(name) != source["sha256"]:
+                raise ValueError("含不属于本清单的原图或原图已被替换。")
+            if item["verdict"] == "fail":
+                continue  # A replacement for this original must appear in another input.
+            if name in selected:
+                raise ValueError("同一原图有多个候选版本，请先确定唯一版本。")
+            delivery.validate_source(source)
+            if not item["files"]:
+                raise ValueError("有成品缺件，停止合并。")
+            for record in item["files"]:
+                delivery._checked_path(part, record)
+            selected[name] = (part, source, item)
+    if len(selected) != len(rows):
+        missing = [r["name"] for r in rows if r["path"] not in selected]
+        return {"status": "partial", "network": False, "new_cost_cny": "0.00", "missing": missing[:50],
+                "missing_count": len(missing), "delivery_ready": False, "next": "先补齐缺件，未创建合并目录。"}
+    _open_target(target, rows, {"originals": args.originals})
+    summary = delivery.combined(target, rows, work, selected, sizes, jpg, args.originals,
+                                {"folder": str(scope), "recursive": args.recursive})
+    checked = delivery.audit(target, work)
+    return {**checked, "results": summary, "new_cost_cny": "0.00"}
+
+
+def _needs_edit(args):
+    defects = {"external", "edge", "overlay", "packaging"}
+    if getattr(args, "reference", None) or getattr(args, "view", "original") == "flat-lay":
+        return True
+    if args.standard == "clean":
+        defects.update(("brand", "tag", "text"))
+    return (bool(args.zones) or bool(defects.intersection(args.issue)) or getattr(args, "compare", False)
+            or any(getattr(args, key, None) for key in ("remove", "label", "extra")))
+
+
+def _choose(row, args, work, candidate):
+    """Look for usable, intact local assets before a paid edit is even planned."""
+    if row["uniform"] or row["empty_alpha"]:
+        raise ValueError("图片没有可辨的主体。请核实原图。")
+    row.update(standard=args.standard, declared_issues=sorted(set(args.issue)),
+               view=getattr(args, "view", "original"), zones=regions.parse(args.zones),
+               angle=0, alpha_required=args.transparent)
+    if candidate:
+        checked = describe(candidate)
+        if checked["uniform"] or checked["empty_alpha"] or checked["sha256"] == row["sha256"]:
+            raise ValueError("候选图为空或与原图相同。")
+        if args.transparent and not checked["alpha"]:
+            raise ValueError("候选图不含实际透明度，不能交付透明稿。")
+        row.update(kind="external", master=checked["path"], master_sha256=checked["sha256"],
+                   additional=[checked])
+        return
+    if not _needs_edit(args):
+        prior = approved(work, row, args.standard)
+        if prior:
+            master, angle = prior
+            row.update(kind="reviewed", master=str(master), master_sha256=sha(secure_bytes(master)), angle=angle)
+            return
+        if row["clear_corners"] or (args.action == "local" and row["alpha"]):
+            row.update(kind="alpha", master=row["path"], master_sha256=row["sha256"])
+            return
+        if not args.transparent and row["flat_frame"] and not row["alpha"]:
+            row.update(kind="white", master=row["path"], master_sha256=row["sha256"])
+            return
+        if row["alpha"] and args.action != "local":
+            raise ValueError("有局部透明度但边界不清，请对照原图，避免重复生成。")
+    if args.action == "local":
+        raise ValueError("本地收尾只接受已有合格图、透明稿或配对候选。请先核实需精修的原片。")
+    row.update(kind="refine")
+
+
+def _stage(args, work):
+    files, scope, excluded = recognize.gather(args, work)
+    if any(work in p.parents or p == work for p in files):
+        raise ValueError("源图不能来自私有回执目录。")
+    rows, bad = scan(files, scope)
+    errors = excluded + bad
+    if errors:
+        return None, {"status": "partial", "input_files": len(files) + len(excluded),
+                      "skipped": len(errors), "errors": errors[:50], "network": False,
+                      "next": "先核对缺失或损坏文件。未上传本批任何图片。", "images_sent": 0}
+    _inventory(args, rows)
+    if getattr(args, "compare", False) and len(rows) != 1:
+        raise ValueError("同图对比请明确选择一张原片，确认后才各生成一张。")
+    reference = getattr(args, "reference", None)
+    if reference:
+        if len(rows) != 1 or scope:
+            raise ValueError("附加参考图仅用于明确选择的一张原片。整批请逐款填写计划。")
+        ref = describe(reference.expanduser())
+        if ref["uniform"] or ref["empty_alpha"] or ref["sha256"] == rows[0]["sha256"]:
+            raise ValueError("需要同款同色的独立参考图，不能是空图或重复原片。")
+        if work in Path(ref["path"]).parents:
+            raise ValueError("参考图不能来自私有回执目录。")
+        rows[0]["additional"] = [ref]
+    candidates = getattr(args, "candidate", None)
+    if candidates and (len(candidates) != len(rows) or scope):
+        raise ValueError("已有修图请用 --input 和 --candidate 按相同顺序逐张配对。")
+    for i, row in enumerate(rows):
+        try:
+            _choose(row, args, work, candidates[i].expanduser() if candidates else None)
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"{row['name']} 预检失败。{exc}") from None
+    return rows, destination(args, files[0], scope, work.parent)
+
+
+def _plan(args, rows, target, work, opts):
+    """Bind each order to the full roster including local rows, account and intended output."""
+    models = [arkgen.DEFAULT_MODEL, arkgen.FLASH_MODEL] if args.compare else [arkgen.norm_model(args.model)]
+    if any(m not in arkgen.MODELS for m in models):
+        raise ValueError("仅支持 Seedream 5.5 和 Seedream 5.0 Flash。")
+    subject = args.subject or "exact product(s) shown in the source photo, with all their real accessories"
+    if args.count:
+        subject += f" (keep exactly {args.count} main items)"
+    job = {"standard": args.standard, "size": args.size, "subject": subject,
+           "view": args.view, "zones": args.zones,
+           "background": "transparent" if args.transparent else "opaque"}
+    for attr in ("remove", "keep", "fringe", "extra", "label"):
+        if getattr(args, attr):
+            job[attr] = getattr(args, attr)
+    if "external" in args.issue and not args.remove:
+        job["remove"] = "unrelated people, hands, feet, props and surroundings outside the product"
+    if args.standard == "preserve":
+        if "overlay" in args.issue:
+            job["remove"] = (job.get("remove", "") + " All non-product promotional overlays and shadows.").strip()
+        if "packaging" in args.issue:
+            job["remove"] = (job.get("remove", "") + " Disposable packaging and packing bands.").strip()
+    if "edge" in args.issue:
+        job["extra"] = (job.get("extra", "") + " Remove stray edge remnants without trimming real parts.").strip()
+    key = arkgen.resolve_key()[0]
+    if key and len(key) >= 8 and key in json.dumps(job, ensure_ascii=False):
+        raise ValueError("请从处理要求中移除密钥。")
+    folder = work.resolve() / "requests" / digest([rows, str(target), job, opts, models, args.workers])
+    plans = []
+    for i, row in enumerate(rows, 1):
+        if row["kind"] != "refine":
+            continue
+        for j, model in enumerate(models, 1):
+            sources = [row["path"]] + [item["path"] for item in row.get("additional", [])]
+            plans.append(dict(job, model=model, input=sources, out=f"generated/{i:05d}-{j}.png"))
+    blob = "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in plans).encode()
+    plan = folder / "plan.jsonl"
+    if not plan.exists():
+        try:
+            atomic(plan, blob)
+        except FileExistsError:
+            pass
+    if plan.is_symlink() or folder.resolve() != folder or plan.read_bytes() != blob:
+        raise ValueError("本次计划与私有记录不符，请核实。")
+    return ["--plan", str(plan), "--meta", str(folder / "receipts.jsonl"), "--skip-existing",
+            "--concurrency", str(args.workers), "--retries", "0"]
+
+
+def _generate(params):
+    return arkgen.cmd_generate(arkgen.build_parser().parse_args(["generate", *params]))
+
+
+def _attach(row, line):
+    if (row["path"] != line["inputs"][0] or row["sha256"] != line["input_sha256"][0]
+            or row["standard"] != line["standard"]):
+        raise ValueError("精修回执与原图位置、内容或规范不一致。")
+    if [item["sha256"] for item in row.get("additional", [])] != line["input_sha256"][1:]:
+        raise ValueError("精修参考图与本次输入不一致。")
+    row.update(master=line["output"], master_sha256=line["sha256"], model=line["model"],
+               view=line["view"], zones=line["zones"],
+               prompt_sha256=line["prompt_sha256"])
+
+
+def process(args, work):
+    """The shortcut uses the same model API, price checks and ledger as a full plan."""
+    stop = {"status": "needs_review", "images_sent": 0, "network": False, "new_cost_cny": "0.00",
+            "standard": args.standard}
+    if getattr(args, "view", None) == "flat-lay" and not args.reference:
+        return {**stop, "next": "只有明确要求展开时才做平铺。请提供同款同色展开参考图，暂不上传。"}
+    if (args.occluded or "occluded" in args.issue) and not getattr(args, "reference", None):
+        return {**stop, "next": "实物被遮挡。请先找同款同色无遮挡原图，缺少依据时不能猜补。"}
+    if args.standard == "clean" and "uncertain-mark" in args.issue:
+        return {**stop, "next": "请核实疑似品牌图案，避免误删商品本身的普通装饰。"}
+    rows, target = _stage(args, work)
+    if rows is None:
+        return target
+    opts = _output_options(args, rows)
+    _space(target, rows, opts)
+    required = [row for row in rows if row["kind"] == "refine"]
+    summary = dict(requested=len(rows), unique_images=len({r["sha256"] for r in rows}),
+                   local=len(rows) - len(required), by_kind=dict(Counter(r["kind"] for r in rows)),
+                   standard=args.standard, expected_count=args.count, sizes=opts["sizes"],
+                   network=False, images_sent=0, out=str(target), new_cost_cny="0.00")
+    if required:
+        params = _plan(args, rows, target, work, opts)
+        confirmed = getattr(args, "confirmed", False)
+        if not confirmed:
+            quote = _generate(params + ["--dry-run"])
+            paid = quote["to_generate"] > 0
+            if args.action == "quote" or paid:
+                total = quote["estimate"]["total_cny"]
+                if not paid:
+                    next_step = "结果可复用，无需新增费用。"
+                elif not quote["expect"]:
+                    next_step = "当前只能估价。先在本机隐藏输入框配置火山方舟 API Key，再重新报价确认。"
+                else:
+                    next_step = ("按 price_breakdown 报上传范围、张数、单价和预计人民币总额。"
+                                 "账户优惠及实际扣费以方舟账单为准。等本次确认。")
+                return {**summary, **quote, "confirmation_required": paid,
+                        "status": "quoted" if args.action == "quote" else "needs_confirmation",
+                        "estimated_cost_cny": total, "charged_now_cny": "0.00", "next": next_step}
+        elif not args.expect or not args.max_cost_cny:
+            raise ValueError("收费前先报价确认，再提供一次性确认码与本次人民币上限。")
+        for row in rows:
+            delivery.validate_source(row)
+        # Check the destination supports atomic writes before charging. On
+        # failure preserve the provider ledger, not an empty delivery marker.
+        delivery.start(target)
+        try:
+            auth = ["--confirmed", "--expect", args.expect, "--max-cost-cny", args.max_cost_cny] if confirmed else []
+            result = _generate(params + auth)
+            summary.update(network=bool(result["requests"]), requests=result["requests"],
+                           images_sent=result["images_sent"],
+                           generated=result["succeeded"], reused=result["reused"], skipped=result["skipped"],
+                           failed=result["failed"], pending=result["pending"], new_cost_cny=result["cost_estimate_cny"],
+                           known_cost_estimate_cny=result["known_cost_estimate_cny"])
+            if not result["ok"]:
+                return {**summary, "status": "partial", "delivery_ready": False,
+                        "errors": result["errors"][:5], "next": result["next"]}
+            verified = arkgen.verified_outputs(params)
+            if args.compare:
+                return _compare(args, target, work, opts, verified, summary)
+            if len(required) != len(verified):
+                raise ValueError("回执与原片数量不一致。")
+            for row, line in zip(required, verified):
+                _attach(row, line)
+            return _finish(rows, target, work, opts, summary)
+        finally:
+            marker = target / ".ecommerce-output"
+            if target.is_dir() and marker.is_file() and list(target.iterdir()) == [marker]:
+                marker.unlink()
+                target.rmdir()
+    if args.action == "quote":
+        return {**summary, "status": "quoted", "confirmation_required": False, "to_generate": 0,
+                "estimate": {"total_cny": 0.0}, "estimated_cost_cny": 0.0, "charged_now_cny": "0.00",
+                "price_breakdown": [], "next": "无需新增费用，直接本地处理。"}
+    if getattr(args, "confirmed", False):
+        raise ValueError("本次没有新增费用，请勿传入旧确认码。")
+    _open_target(target, rows, opts)
+    return _finish(rows, target, work, opts, summary)
+
+
+def _verified_row(line, transparent=False):
+    inputs = [describe(Path(path)) for path in line["inputs"]]
+    if [f["sha256"] for f in inputs] != line["input_sha256"]:
+        raise ValueError("精修输入已变化，请核实原图和全部参考图。")
+    first = inputs[0]
+    row = dict(first, name=Path(first["path"]).name, kind="refine", standard=line["standard"],
+               additional=inputs[1:], alpha_required=transparent)
+    _attach(row, line)
+    return row
+
+
+def _pair(verified):
+    if len(verified) != 2 or {x["model"] for x in verified} != {arkgen.DEFAULT_MODEL, arkgen.FLASH_MODEL}:
+        raise ValueError("对比需要同一张原片在 5.5 和 5.0 Flash 各一张的回执。")
+    a, b = verified
+    for field in ("inputs", "input_sha256", "standard", "prompt_sha256", "size", "background", "view", "zones"):
+        if a[field] != b[field]:
+            raise ValueError("原图、参考、提示词、规格或背景不一致，不能当作同条件对比。")
+    return sorted(verified, key=lambda x: x["model"] != arkgen.DEFAULT_MODEL)
+
+
+def _preview(folder, files):
+    """Label the proof sheet only. The product images are never annotated."""
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+    from pictures import on_white
+    canvas = Image.new("RGB", (1504, 563), "#eef1f3")
+    draw = ImageDraw.Draw(canvas)
+    for option in ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", "C:/Windows/Fonts/arialbd.ttf",
+                   "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
+        if Path(option).is_file():
+            try:
+                font = ImageFont.truetype(option, 22)
+                break
+            except OSError:
+                continue
+    else:
+        font = ImageFont.load_default()
+    for index, (label, path) in enumerate(files):
+        x = 14 + index * 496
+        with Image.open(path) as im:
+            thumb = on_white(ImageOps.exif_transpose(im).convert("RGBA"))
+            thumb.thumbnail((484, 484), Image.Resampling.LANCZOS)
+            draw.rectangle((x, 14, x + 483, 497), fill="white")
+            canvas.paste(thumb, (x + (484 - thumb.width) // 2, 14 + (484 - thumb.height) // 2))
+        draw.text((x + 242, 529), label, font=font, fill="#1a313b", anchor="mm")
+    file = folder / "comparison.png"
+    atomic(file, image_bytes(canvas))
+    return str(file)
+
+
+def _compare(args, target, work, opts, verified, summary):
+    lines = _pair(verified)
+    cards = [("Original", lines[0]["inputs"][0])]
+    options = []
+    for i, line in enumerate(lines):
+        label = "Seedream 5.5" if not i else "Seedream 5.0 Flash"
+        sub = target / ("5.5" if not i else "flash")
+        row = _verified_row(line, args.transparent)
+        delivery.start(sub)
+        result = _finish([row], sub, work, dict(opts, source_scope=None),
+                         {"out": str(sub), "model": line["model"], "unit_cny": line["estimated_cny"]})
+        options.append(result)
+        if result["status"] == "ready_for_review":
+            rendered = result["results"]["first"]["white"]
+            cards.append((label + f"   /   CNY {line['estimated_cny']:.2f}", rendered))
+    ready = len(cards) == 3
+    preview = _preview(target, cards) if ready else None
+    report = {"status": "comparison_ready" if ready else "partial", "comparison": preview,
+              "delivery_ready": False, "choices": options,
+              "next": "分别检查两个子目录的成品和放大细节，按原片保真度和费用择一。只能对选定的子目录验收打包。"}
+    save_json(target / "comparison.json", report)
+    return {**summary, **report}
+
+
+def finish_generated(args, work, parameters):
+    """Use only fully verified Ark outputs. Never accept a directory of arbitrary results."""
+    verified = arkgen.verified_outputs(parameters)
+    if not verified:
+        raise ValueError("没有可核对的生成结果。")
+    if args.select_model:
+        model = arkgen.norm_model(args.select_model)
+        verified = [line for line in _pair(verified) if model == line["model"]]
+        if not verified:
+            raise ValueError("请选择 5.5 或 flash。")
+    elif args.compare:
+        verified = _pair(verified)
+    elif len({x["inputs"][0] for x in verified}) != len(verified):
+        raise ValueError("同一原片有多个候选，使用 --compare 对照或 --select-model 选择一版。")
+    rows = [_verified_row(line, args.transparent) for line in verified]
+    if len(rows) > 1:
+        try:
+            parent = Path(os.path.commonpath([str(Path(x["path"]).parent) for x in rows]))
+            if parent != Path(parent.anchor) and parent != Path.home():
+                for entry in rows:
+                    entry["name"] = Path(entry["path"]).relative_to(parent).as_posix()
+        except ValueError:
+            pass
+    target = destination(args, rows[0]["path"], None, work.parent)
+    opts = _output_options(args, rows[:1] if args.compare else rows)
+    _open_target(target, rows, opts)
+    report = {"network": False, "new_cost_cny": "0.00", "generated_verified": len(rows), "out": str(target)}
+    if args.compare:
+        return _compare(args, target, work, opts, verified, report)
+    return _finish(rows, target, work, opts, report)

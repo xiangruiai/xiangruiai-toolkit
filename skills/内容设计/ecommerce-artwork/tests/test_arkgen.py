@@ -17,21 +17,22 @@ sys.path.insert(0, str(SCRIPTS))
 import arkgen  # noqa: E402
 
 
-def fake_png_bytes(w=1600, h=1600, color_type=2):
-    """Smallest byte string that passes arkgen._png_info (not a decodable image)."""
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + (13).to_bytes(4, "big") + b"IHDR"
-        + w.to_bytes(4, "big") + h.to_bytes(4, "big")
-        + bytes([8, color_type, 0, 0, 0]) + b"\x00\x00\x00\x00"
-    )
+def image_bytes(w=1600, h=1600, fmt="PNG", color=(45, 97, 120), transparent=False):
+    from PIL import Image
+    out = io.BytesIO()
+    im = Image.new("RGB", (w, h), color)
+    if transparent:
+        im = im.convert("RGBA")
+        im.putpixel((0, 0), (0, 0, 0, 0))
+    im.save(out, fmt)
+    return out.getvalue()
 
 
 class FakeHTTPResponse:
     def __init__(self, body):
         self._body = body
 
-    def read(self):
+    def read(self, size=-1):
         return self._body
 
     def __enter__(self):
@@ -49,7 +50,7 @@ def http_error(code, payload):
 
 
 def successful_doc(w=1600, h=1600, model="doubao-seedream-5-5-261028"):
-    blob = fake_png_bytes(w, h)
+    blob = image_bytes(w, h)
     return {
         "model": model,
         "created": 1797913824,
@@ -72,7 +73,7 @@ class Pricing(unittest.TestCase):
         self.assertEqual(arkgen.size_to_pixels("1600x1600"), 2560000)
         self.assertEqual(arkgen.size_to_pixels("2048×2048"), 4194304)
         self.assertIsNone(arkgen.size_to_pixels("huge"))
-        self.assertEqual(arkgen.size_to_pixels(None), 2048 * 2048)
+        self.assertIsNone(arkgen.size_to_pixels(None))
 
     def test_seedream55_tiers_and_total(self):
         est = arkgen.estimate_cost("doubao-seedream-5-5-261028", 1, 1, "1600x1600")
@@ -93,13 +94,16 @@ class Pricing(unittest.TestCase):
         price2, _ = arkgen.tier_price("doubao-seedream-5-5-261028", 2610001)
         self.assertEqual(price2, 0.23)
 
-    def test_pro_first_input_free_and_multi_refs(self):
-        one = arkgen.estimate_cost("doubao-seedream-5-0-pro-260628", 1, 1, "1600x1600")
-        self.assertEqual(one["billed_input_images"], 0)
-        self.assertEqual(one["total_cny"], 0.30)
-        two = arkgen.estimate_cost("doubao-seedream-5-0-pro-260628", 2, 1, "1600x1600")
-        self.assertEqual(two["billed_input_images"], 1)
-        self.assertEqual(two["total_cny"], 0.32)
+    def test_only_two_models_accept_canonical_ids_and_supported_aliases(self):
+        self.assertEqual(list(arkgen.MODELS), [arkgen.DEFAULT_MODEL, arkgen.FLASH_MODEL])
+        for model in ("5.5", "Seedream 5.5", arkgen.DEFAULT_MODEL):
+            estimate = arkgen.estimate_cost(model, 2, 1, "1600x1600")
+            self.assertEqual(estimate["model"], arkgen.DEFAULT_MODEL)
+            self.assertEqual(estimate["total_cny"], 0.23)
+        for model in ("flash", "Flash", "5.0-flash", "5.0 Flash", "Seedream 5.0 Flash", arkgen.FLASH_MODEL):
+            estimate = arkgen.estimate_cost(model, 2, 1, "1600x1600")
+            self.assertEqual(estimate["model"], arkgen.FLASH_MODEL)
+            self.assertEqual(estimate["total_cny"], 0.12)
 
     def test_flash_is_flat_and_unknown_model_is_honest(self):
         est = arkgen.estimate_cost("doubao-seedream-5-0-flash-260915", 1, 1, "1600x1600")
@@ -120,16 +124,18 @@ class PromptTemplate(unittest.TestCase):
         )
         self.assertIn("showing ONLY the plaid wool scarf", text)
         self.assertIn("Remove completely: sunglasses; paper tag with string; wooden floor", text)
-        self.assertIn("do not move, rotate, zoom, crop, mirror or recompose it", text)
-        self.assertIn("no letters, no numbers, no logo", text)
-        self.assertIn("do not draw any text anywhere in the image", text)
-        self.assertIn("silhouette, corners, edges and fringe", text)
+        self.assertIn("do not move, rotate, zoom, crop, mirror or recompose", text.lower())
+        self.assertIn("no letters, no numbers", text)
+        self.assertIn("brand lettering", text)
+        self.assertIn("Remove external hangtags", text)
+        self.assertIn("Remove all brand logos", text)
+        self.assertIn("Keep the fringe complete", text)
         self.assertIn("#FFFFFF", text)
         self.assertTrue(text.endswith("Remove gray haze over fringe."))
 
     def test_none_switches_and_required_subject(self):
         text = arkgen.build_prompt("navy cap", label="none", fringe="none")
-        self.assertNotIn("no letters, no numbers", text)
+        self.assertIn("no letters, no numbers", text)
         self.assertNotIn("silhouette, corners", text)
         self.assertIn("navy cap", text)
         with self.assertRaises(arkgen.ArkError):
@@ -169,7 +175,7 @@ class Transport(unittest.TestCase):
                                        timeout=30, retries=0)
         self.assertEqual(doc["usage"]["output_tokens"], 10000)
         req = captured["req"]
-        self.assertEqual(req.headers["Authorization"], "Bearer secret-key")
+        self.assertEqual(req.get_header("Authorization"), "Bearer secret-key")
         body = json.loads(req.data.decode("utf-8"))
         self.assertFalse(body["watermark"])
 
@@ -184,7 +190,7 @@ class Transport(unittest.TestCase):
 
         with mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=fake_urlopen), \
                 mock.patch.object(arkgen.time, "sleep", return_value=None):
-            doc = arkgen.post_generate({"prompt": "x"}, "k", timeout=30, retries=1)
+            doc = arkgen.post_generate({"model": arkgen.DEFAULT_MODEL, "prompt": "x"}, "k", timeout=30, retries=1)
         self.assertEqual(calls["n"], 2)
         self.assertIn("data", doc)
 
@@ -198,21 +204,31 @@ class Transport(unittest.TestCase):
         with mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=fake_urlopen), \
                 mock.patch.object(arkgen.time, "sleep", return_value=None):
             with self.assertRaises(arkgen.ArkError) as ctx:
-                arkgen.post_generate({"prompt": "x"}, "k", timeout=30, retries=2)
+                arkgen.post_generate({"model": arkgen.DEFAULT_MODEL, "prompt": "x"}, "k", timeout=30, retries=2)
         self.assertEqual(calls["n"], 1)
         self.assertIn("401", str(ctx.exception))
         self.assertIn("ARK_API_KEY", str(ctx.exception))
 
 
-class GenerateCLI(unittest.TestCase):
+class OfflineCLI(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
         self.tmp = Path(self._td.name)
         self.src = self.tmp / "orig.jpg"
-        self.src.write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
-
-    def tearDown(self):
-        self._td.cleanup()
+        self.src.write_bytes(image_bytes(40, 45, "JPEG"))
+        self.src2 = self.tmp / "orig2.jpg"
+        self.src2.write_bytes(image_bytes(40, 45, "JPEG", (105, 30, 17)))
+        env = {"HOME": str(self.tmp), "USERPROFILE": str(self.tmp),
+               "ECOMMERCE_ARTWORK_HOME": str(self.tmp / "private"),
+               "ECOMMERCE_ARK_KEY_FILE": str(self.tmp / "missing"),
+               "ARK_API_KEY": ""}
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        network = mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=AssertionError("no network"))
+        self.network = network.start()
+        self.addCleanup(network.stop)
 
     def _run(self, argv):
         buf = io.StringIO()
@@ -220,6 +236,16 @@ class GenerateCLI(unittest.TestCase):
             code = arkgen.main(argv)
         return code, buf.getvalue()
 
+    def _authorized(self, argv):
+        code, raw = self._run(argv + ["--dry-run"])
+        self.assertEqual(code, 0, raw)
+        quote = json.loads(raw)
+        self.assertTrue(quote["expect"], raw)
+        return self._run(argv + ["--confirmed", "--expect", quote["expect"],
+                                 "--max-cost-cny", str(quote["estimate"]["total_cny"])])
+
+
+class GenerateCLI(OfflineCLI):
     def test_dry_run_never_touches_network(self):
         with mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=AssertionError("no network")):
             code, out = self._run([
@@ -236,11 +262,11 @@ class GenerateCLI(unittest.TestCase):
         env = {"ARK_API_KEY": "super-secret-test-key"}
         out = self.tmp / "out.png"
         meta = self.tmp / "meta.jsonl"
-        with mock.patch.dict(os.environ, env, clear=True):
+        with mock.patch.dict(os.environ, env, clear=False):
             with mock.patch.object(arkgen.urllib.request, "urlopen",
                                    side_effect=lambda req, timeout=None:
                                    FakeHTTPResponse(json.dumps(successful_doc()).encode("utf-8"))):
-                code, stdout = self._run([
+                code, stdout = self._authorized([
                     "generate", "--input", str(self.src), "--out", str(out),
                     "--subject", "plaid wool scarf", "--remove", "paper tag; wooden floor",
                     "--fringe", "fringe", "--meta", str(meta),
@@ -274,17 +300,20 @@ class GenerateCLI(unittest.TestCase):
 
     def test_batch_writes_one_output_per_input_and_bundle_sends_list(self):
         second = self.tmp / "second.jpg"
-        second.write_bytes(b"\xff\xd8\xff\xe0second")
+        second.write_bytes(self.src2.read_bytes())
         sent = []
 
         def fake_urlopen(req, timeout=None):
             sent.append(json.loads(req.data.decode("utf-8")))
-            return FakeHTTPResponse(json.dumps(successful_doc()).encode("utf-8"))
+            doc = successful_doc(1024, 1024) if sent[-1]["size"] == "1024x1024" else successful_doc()
+            if isinstance(sent[-1]["image"], list):
+                doc["usage"]["input_images"] = len(sent[-1]["image"])
+            return FakeHTTPResponse(json.dumps(doc).encode("utf-8"))
 
-        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=True), \
+        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=False), \
                 mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=fake_urlopen):
             outdir = self.tmp / "batch"
-            code, stdout = self._run([
+            code, stdout = self._authorized([
                 "generate", "--input", str(self.src), str(second), "--out-dir", str(outdir),
                 "--subject", "scarf", "--size", "1024x1024",
             ])
@@ -295,7 +324,7 @@ class GenerateCLI(unittest.TestCase):
             self.assertIsInstance(sent[0]["image"], str)
 
             sent.clear()
-            code2, stdout2 = self._run([
+            code2, stdout2 = self._authorized([
                 "generate", "--input", str(self.src), str(second),
                 "--bundle", "--out", str(self.tmp / "fused.png"), "--subject", "scarf",
             ])
@@ -306,7 +335,7 @@ class GenerateCLI(unittest.TestCase):
             self.assertTrue(sent[0]["image"][0].startswith("data:image/jpeg;base64,"))
 
     def test_missing_key_is_clear_error(self):
-        with mock.patch.dict(os.environ, {}, clear=True), \
+        with mock.patch.dict(os.environ, {}, clear=False), \
                 mock.patch.object(arkgen, "key_candidates", return_value=[]):
             code, stdout = self._run([
                 "generate", "--input", str(self.src), "--out", str(self.tmp / "o.png"),
@@ -374,24 +403,7 @@ class FlattenAndIslands(unittest.TestCase):
             self.assertIsNone(docs["clean"]["review_note"])
 
 
-class PlanAndGuards(unittest.TestCase):
-    def setUp(self):
-        self._td = tempfile.TemporaryDirectory()
-        self.tmp = Path(self._td.name)
-        self.src = self.tmp / "orig.jpg"
-        self.src.write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
-        self.src2 = self.tmp / "orig2.jpg"
-        self.src2.write_bytes(b"\xff\xd8\xff\xe0second-jpeg")
-
-    def tearDown(self):
-        self._td.cleanup()
-
-    def _run(self, argv):
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            code = arkgen.main(argv)
-        return code, buf.getvalue()
-
+class PlanAndGuards(OfflineCLI):
     def _writer(self):
         sent = []
 
@@ -411,14 +423,14 @@ class PlanAndGuards(unittest.TestCase):
         plan.write_text("\n".join(json.dumps(r) for r in rows) + "\n", "utf8")
         sent, fake = self._writer()
         meta = self.tmp / "meta.jsonl"
-        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=True), \
+        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=False), \
                 mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=fake):
-            code, out = self._run(["generate", "--plan", str(plan), "--meta", str(meta)])
+            code, out = self._authorized(["generate", "--plan", str(plan), "--meta", str(meta)])
         self.assertEqual(code, 0, out)
         self.assertEqual(len(sent), 2)
         prompts = [p["prompt"] for p in sent]
         self.assertTrue(any("plaid wool scarf" in p and "paper tag; floor" in p for p in prompts))
-        self.assertIn("Custom full prompt for beanie.", prompts)
+        self.assertTrue(any(p.startswith("Custom full prompt for beanie.") and "text-free emblems" in p for p in prompts))
         self.assertTrue((self.tmp / "gen/A.png").is_file())
         self.assertTrue((self.tmp / "gen/B.png").is_file())
         rows_out = [json.loads(line) for line in meta.read_text("utf8").splitlines()]
@@ -436,9 +448,9 @@ class PlanAndGuards(unittest.TestCase):
         plan = self.tmp / "plan.csv"
         plan.write_text(csv_text, "utf8")
         sent, fake = self._writer()
-        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=True), \
+        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=False), \
                 mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=fake):
-            code, out = self._run(["generate", "--plan", str(plan), "--out-dir", str(self.tmp / "gen")])
+            code, out = self._authorized(["generate", "--plan", str(plan), "--out-dir", str(self.tmp / "gen")])
         self.assertEqual(code, 0, out)
         self.assertEqual(len(sent), 2)
         self.assertTrue((self.tmp / "gen/orig_gen.png").is_file())
@@ -446,7 +458,7 @@ class PlanAndGuards(unittest.TestCase):
         cap_prompt = next(p["prompt"] for p in sent if "navy cap" in p["prompt"])
         self.assertNotIn("silhouette, corners", cap_prompt)
         beanie_prompt = next(p["prompt"] for p in sent if "wool beanie" in p["prompt"])
-        self.assertIn("silhouette, corners, edges and fringe, edges", beanie_prompt)
+        self.assertNotIn("fringe", beanie_prompt)
 
     def test_bad_plan_row_fails_before_any_request(self):
         plan = self.tmp / "bad.jsonl"
@@ -459,25 +471,22 @@ class PlanAndGuards(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("找不到输入图", json.loads(out)["error"])
 
-    def test_skip_existing_marks_skipped_without_network(self):
+    def test_skip_existing_rejects_unverified_outputs_without_network(self):
         pre = self.tmp / "gen" / "orig_gen.png"
         pre.parent.mkdir(parents=True)
         pre.write_bytes(b"already")
         with mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=AssertionError("no network")):
             code, out = self._run(["generate", "--input", str(self.src), "--out-dir", str(self.tmp / "gen"),
                                    "--subject", "scarf", "--skip-existing"])
-        self.assertEqual(code, 0, out)
-        doc = json.loads(out)
-        self.assertEqual(doc["planned"], 1)
-        self.assertEqual(doc["skipped"], 1)
-        self.assertEqual(doc["requests"], 0)
+        self.assertEqual(code, 2, out)
+        self.assertIn("--skip-existing", json.loads(out)["error"])
         self.assertEqual(pre.read_bytes(), b"already")
 
     def test_budget_cap_blocks_before_network_and_mentions_flag(self):
         inputs = []
         for i in range(10):
             p = self.tmp / f"in{i}.jpg"
-            p.write_bytes(b"\xff\xd8\xff\xe0" + bytes([i]))
+            p.write_bytes(image_bytes(50, 50, "JPEG", (i * 20, 20, 10)))
             inputs.append(str(p))
         with mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=AssertionError("no network")):
             code, out = self._run(["generate", "--input", *inputs, "--out-dir", str(self.tmp / "gencap"),
@@ -497,19 +506,16 @@ class PlanAndGuards(unittest.TestCase):
         self.assertEqual(doc["estimate"]["total_cny"], 1.8)
         self.assertIn("budget_note", doc)
         self.assertNotIn("requests", doc)
-        # default cap is 50 CNY (277 x 0.18 = 49.86 pass; 278 x 0.18 = 50.04 blocked)
-        self.assertEqual(arkgen.DEFAULT_MAX_COST_CNY, 50.0)
-        self.assertGreater(278 * 0.18, arkgen.DEFAULT_MAX_COST_CNY)
-        self.assertLess(277 * 0.18, arkgen.DEFAULT_MAX_COST_CNY)
+        self.assertIsNone(arkgen.cmd_models(None)["default_max_cost_cny"])
 
     def test_meta_reuse_copies_old_result_for_free_and_allow_repeat_regen(self):
         plan = self.tmp / "plan.jsonl"
         plan.write_text(json.dumps({"input": "orig.jpg", "subject": "navy cap", "out": "gen1/cap.png"}) + "\n", "utf8")
         meta = self.tmp / "meta.jsonl"
         sent, fake = self._writer()
-        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=True), \
+        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=False), \
                 mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=fake):
-            code, out = self._run(["generate", "--plan", str(plan), "--meta", str(meta)])
+            code, out = self._authorized(["generate", "--plan", str(plan), "--meta", str(meta)])
             self.assertEqual(code, 0, out)
             self.assertEqual(len(sent), 1)
             plan2 = self.tmp / "plan2.jsonl"
@@ -523,7 +529,7 @@ class PlanAndGuards(unittest.TestCase):
             self.assertEqual(doc["cost_estimate_cny"], 0.0)
             self.assertEqual((self.tmp / "gen1/cap.png").read_bytes(), (self.tmp / "gen2/cap.png").read_bytes())
             with mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=fake):
-                code, out = self._run(["generate", "--plan", str(plan2), "--meta", str(meta),
+                code, out = self._authorized(["generate", "--plan", str(plan2), "--meta", str(meta),
                                        "--allow-repeat", "--overwrite"])
             self.assertEqual(code, 0, out)
             self.assertEqual(len(sent), 2)
@@ -531,10 +537,10 @@ class PlanAndGuards(unittest.TestCase):
     def test_invalid_response_image_is_rejected_without_writing(self):
         bad_doc = {"data": [{"b64_json": base64.b64encode(b"<html>oops</html>").decode(),
                              "size": "1600x1600"}], "usage": {}}
-        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=True), \
+        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=False), \
                 mock.patch.object(arkgen.urllib.request, "urlopen",
                                   side_effect=lambda req, timeout=None: FakeHTTPResponse(json.dumps(bad_doc).encode("utf-8"))):
-            code, out = self._run(["generate", "--input", str(self.src), "--out", str(self.tmp / "bad.png"),
+            code, out = self._authorized(["generate", "--input", str(self.src), "--out", str(self.tmp / "bad.png"),
                                    "--subject", "cap"])
         self.assertEqual(code, 2)
         self.assertIn("PNG/JPEG", out)
@@ -545,9 +551,9 @@ class PlanAndGuards(unittest.TestCase):
         rows = [{"input": "orig.jpg", "subject": "cap", "out": f"gen/c{i}.png"} for i in range(6)]
         plan.write_text("\n".join(json.dumps(r) for r in rows) + "\n", "utf8")
         sent, fake = self._writer()
-        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=True), \
+        with mock.patch.dict(os.environ, {"ARK_API_KEY": "k"}, clear=False), \
                 mock.patch.object(arkgen.urllib.request, "urlopen", side_effect=fake):
-            code, out = self._run(["generate", "--plan", str(plan), "--meta", str(self.tmp / "m.jsonl")])
+            code, out = self._authorized(["generate", "--plan", str(plan), "--meta", str(self.tmp / "m.jsonl")])
         self.assertEqual(code, 0, out)
         doc = json.loads(out)
         self.assertEqual(doc["planned"], 6)
