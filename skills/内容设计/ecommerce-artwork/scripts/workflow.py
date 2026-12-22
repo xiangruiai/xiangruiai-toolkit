@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import time
 
 import delivery
 import arkgen
@@ -150,7 +151,7 @@ def _finish(rows, out, work, opts, base):
                 "next": "保留原回执，核对后只补本地导出。"}
     return {**base, "status": "ready_for_review" if results["complete"] else "partial",
             "delivery_ready": False, "results": results,
-            "next": "查看对照页和逐图清单，检查原始分辨率细节，复核后以 audit 校验。"
+            "next": delivery.review_next(results["detail_required"])
                     if results["complete"] else "有缺件或预筛失败，检查 issues.csv。未打包。"}
 
 
@@ -254,7 +255,7 @@ def _stage(args, work):
                       "next": "先核对缺失或损坏文件。未上传本批任何图片。", "images_sent": 0}
     _inventory(args, rows)
     if getattr(args, "compare", False) and len(rows) != 1:
-        raise ValueError("同图对比请明确选择一张原片，确认后才各生成一张。")
+        raise ValueError("同图对比请明确选择一张原片，两款各生成一张。")
     reference = getattr(args, "reference", None)
     if reference:
         if len(rows) != 1 or scope:
@@ -319,12 +320,16 @@ def _plan(args, rows, target, work, opts):
             pass
     if plan.is_symlink() or folder.resolve() != folder or plan.read_bytes() != blob:
         raise ValueError("本次计划与私有记录不符，请核实。")
-    return ["--plan", str(plan), "--meta", str(folder / "receipts.jsonl"), "--skip-existing",
-            "--concurrency", str(args.workers), "--retries", "0"]
+    params = ["--plan", str(plan), "--meta", str(folder / "receipts.jsonl"), "--skip-existing",
+              "--concurrency", str(args.workers), "--retries", "0"]
+    # Keep the selected files bound to this invocation even without a quote.
+    selected = [[row["sha256"], *[ref["sha256"] for ref in row.get("additional", [])]]
+                for row in rows if row["kind"] == "refine" for _ in models]
+    return params, (sha(blob), selected)
 
 
-def _generate(params):
-    return arkgen.cmd_generate(arkgen.build_parser().parse_args(["generate", *params]))
+def _generate(params, selection):
+    return arkgen.cmd_generate(arkgen.build_parser().parse_args(["generate", *params]), selection=selection)
 
 
 def _attach(row, line):
@@ -339,7 +344,22 @@ def _attach(row, line):
 
 
 def process(args, work):
-    """The shortcut uses the same model API, price checks and ledger as a full plan."""
+    """Time the script separately from any host planning or human wait."""
+    start = time.monotonic()
+    result = _process(args, work)
+    end = time.monotonic()
+    export_start = result.pop("_export_start", end)
+    generation = result.pop("_generation_s", 0.0)
+    result["timing_s"] = {"total": round(end - start, 3), "generation": generation,
+                          "export": round(end - export_start, 3)}
+    return result
+
+
+def _process(args, work):
+    direct = getattr(args, "direct", False)
+    confirmed = getattr(args, "confirmed", False)
+    if direct and (confirmed or args.expect is not None):
+        raise ValueError("直接处理与已报价确认不能混用。")
     stop = {"status": "needs_review", "images_sent": 0, "network": False, "new_cost_cny": "0.00",
             "standard": args.standard}
     if getattr(args, "view", None) == "flat-lay" and not args.reference:
@@ -359,14 +379,20 @@ def process(args, work):
                    standard=args.standard, expected_count=args.count, sizes=opts["sizes"],
                    network=False, images_sent=0, out=str(target), new_cost_cny="0.00")
     if required:
-        params = _plan(args, rows, target, work, opts)
-        confirmed = getattr(args, "confirmed", False)
-        if not confirmed:
-            quote = _generate(params + ["--dry-run"])
+        params, selection = _plan(args, rows, target, work, opts)
+        if direct:
+            auth = ["--direct"]
+            if args.max_cost_cny is not None:
+                auth.extend(["--max-cost-cny", args.max_cost_cny])
+        elif not confirmed:
+            auth = []
+            quote = _generate(params + ["--dry-run"], selection)
             paid = quote["to_generate"] > 0
             if args.action == "quote" or paid:
                 total = quote["estimate"]["total_cny"]
-                if not paid:
+                if args.action != "quote":
+                    next_step = "兼容预检，未提交。明确要求处理用 cutout --direct。明确询价才向用户报人民币。"
+                elif not paid:
                     next_step = "结果可复用，无需新增费用。"
                 elif not quote["expect"]:
                     next_step = "当前只能估价。先在本机隐藏输入框配置火山方舟 API Key，再重新报价确认。"
@@ -377,15 +403,19 @@ def process(args, work):
                         "status": "quoted" if args.action == "quote" else "needs_confirmation",
                         "estimated_cost_cny": total, "charged_now_cny": "0.00", "next": next_step}
         elif not args.expect or not args.max_cost_cny:
-            raise ValueError("收费前先报价确认，再提供一次性确认码与本次人民币上限。")
+            raise ValueError("按已接受的报价执行需要一次性确认码和本次人民币上限。")
+        else:
+            auth = ["--confirmed", "--expect", args.expect, "--max-cost-cny", args.max_cost_cny]
         for row in rows:
             delivery.validate_source(row)
         # Check the destination supports atomic writes before charging. On
         # failure preserve the provider ledger, not an empty delivery marker.
         delivery.start(target)
         try:
-            auth = ["--confirmed", "--expect", args.expect, "--max-cost-cny", args.max_cost_cny] if confirmed else []
-            result = _generate(params + auth)
+            result = _generate(params + auth, selection)
+            if result.get("status") == "needs_key":
+                return {**summary, **result, "delivery_ready": False}
+            summary["_generation_s"] = result["elapsed_s"]
             summary.update(network=bool(result["requests"]), requests=result["requests"],
                            images_sent=result["images_sent"],
                            generated=result["succeeded"], reused=result["reused"], skipped=result["skipped"],
@@ -395,12 +425,17 @@ def process(args, work):
                 return {**summary, "status": "partial", "delivery_ready": False,
                         "errors": result["errors"][:5], "next": result["next"]}
             verified = arkgen.verified_outputs(params)
+            summary["_export_start"] = time.monotonic()
             if args.compare:
                 return _compare(args, target, work, opts, verified, summary)
             if len(required) != len(verified):
                 raise ValueError("回执与原片数量不一致。")
             for row, line in zip(required, verified):
                 _attach(row, line)
+                # Direct runs without flagged regions go straight to a
+                # full-image visual comparison. Never self-certify the result.
+                if direct and not row["zones"]:
+                    row["full_review"] = True
             return _finish(rows, target, work, opts, summary)
         finally:
             marker = target / ".ecommerce-output"
@@ -414,6 +449,7 @@ def process(args, work):
     if getattr(args, "confirmed", False):
         raise ValueError("本次没有新增费用，请勿传入旧确认码。")
     _open_target(target, rows, opts)
+    summary["_export_start"] = time.monotonic()
     return _finish(rows, target, work, opts, summary)
 
 

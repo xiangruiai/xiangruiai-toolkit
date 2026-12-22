@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""电商美工。保真抠图、按需精修、本地出图与复核。收费预演与提交分开。"""
+"""电商美工。保真抠图、按需精修、本地出图与复核。明确处理直接执行，询价不上传。"""
 
 import argparse
 import importlib
@@ -13,7 +13,7 @@ import credentials
 import regions
 import recognize
 
-VERSION = "4.1.0"
+VERSION = "4.2.0"
 NAME = "ecommerce-artwork"
 BEAUTIFY_ALIASES = ("beautify", "美化", "美美化", "抠图")
 LIBS = {"PIL": "Pillow>=10", "numpy": "numpy>=1.24", "scipy": "scipy>=1.10"}
@@ -69,7 +69,7 @@ def setup(skip=False):
     unit = arkgen.estimate_cost(arkgen.DEFAULT_MODEL, 1, size=arkgen.DEFAULT_SIZE)["total_cny"]
     owner = "file" if source and source.startswith("file:") else source
     next_step = (libs["next"] if not libs["ready"] else
-                 credentials.REMINDER if configured is False else "先看商品图片，检查零费用复用及本次人民币报价。")
+                 credentials.REMINDER if configured is False else "明确要求美化时用 --direct，按需上传给火山方舟并计费。只询价用 quote。")
     return {
         "skill": NAME, "display_name": "电商美工", "skill_version": VERSION,
         "python": sys.version.split()[0], "python_executable": sys.executable,
@@ -81,7 +81,9 @@ def setup(skip=False):
                     "default_unit_cny": unit, "default_concurrency": arkgen.DEFAULT_CONCURRENCY,
                     "models": [arkgen.MODELS[m]["label"] for m in arkgen.MODELS],
                     "scripts": "scripts/arkgen.py", "billed": True},
-        "quote_required_before_charge": True, "network": False, "images_sent": 0, "new_cost_cny": "0.00",
+        "quote_required_before_charge": False, "quote_policy": "on_request",
+        "direct_processing": "处理指令用 --direct。需要时向火山方舟发送指定图片并计费，安装和询价不上传。",
+        "network": False, "images_sent": 0, "new_cost_cny": "0.00",
         "key_prompt": "skipped" if skip else "not_requested", "next": next_step,
     }
 
@@ -165,7 +167,7 @@ def parser():
     action("inspect", "本地检查清单及联系表，见 inspect --help")
     action("refine", "方舟生成式精修，见 refine --help")
     action("ark", "方舟模型、估价和待核账单，见 ark --help")
-    for name, hint in [("quote", "核算本次清单，不上传"), ("cutout", "方舟单图与批量做白底，优先复用，收费先报价"),
+    for name, hint in [("quote", "核算本次清单，不上传"), ("cutout", "方舟单图与批量做白底，明确处理用 --direct，优先本地复用"),
                        ("local", "只做本地白底、透明底稿整理和验收"),
                        ("finish", "以 -- 分隔交付参数和已完成的精修参数，按原图逐项核对")]:
         cmd = action(name, hint, BEAUTIFY_ALIASES if name == "cutout" else ())
@@ -190,7 +192,7 @@ def parser():
         if name in ("cutout", "quote"):
             models = cmd.add_mutually_exclusive_group()
             models.add_argument("--model", default=arkgen.DEFAULT_MODEL, help="默认使用 flash，可明确选择 5.5")
-            models.add_argument("--compare", action="store_true", help="同一张图，两个模型各生成一次，须单独确认")
+            models.add_argument("--compare", action="store_true", help="仅明确要求对比时，同一张图两个模型各生成一次")
             cmd.add_argument("--view", choices=["original", "flat-lay"], default="original",
                              help="保持原摆法。仅要求展开时用 flat-lay，须提供已核对的同款参考。")
             cmd.add_argument("--reference", type=Path,
@@ -199,7 +201,7 @@ def parser():
             for option in ("remove", "fringe", "extra", "label"):
                 cmd.add_argument("--" + option)
             cmd.add_argument("--size", default=arkgen.DEFAULT_SIZE, help="方舟生成尺寸，与本地 --sizes 分开")
-            cmd.add_argument("--workers", type=int, choices=range(1, 5), default=2)
+            cmd.add_argument("--workers", type=int, choices=range(1, 5), default=arkgen.DEFAULT_CONCURRENCY)
         if name == "finish":
             choose = cmd.add_mutually_exclusive_group()
             choose.add_argument("--compare", action="store_true", help="两种模型对同一原片的只读对照")
@@ -219,6 +221,8 @@ def parser():
         count.add_argument("--pair", action="store_const", dest="count", const=2, help="同 --count 2")
         cmd.add_argument("--keep", default="", help="在复核清单里记录必须保留的特征")
         if name == "cutout":
+            cmd.add_argument("--direct", action="store_true",
+                              help="已指定要处理的商品，按需上传并计费。可加 --max-cost-cny 限制本次总预算")
             cmd.add_argument("--confirmed", action="store_true")
             cmd.add_argument("--expect")
             cmd.add_argument("--max-cost-cny")
@@ -312,7 +316,7 @@ def main(argv=None):
     if result.get("ready") is False:
         return 1
     if result.get("ok") is False or result.get("status") in {
-            "error", "partial", "needs_recovery", "needs_confirmation", "needs_review"}:
+            "error", "partial", "needs_recovery", "needs_confirmation", "needs_review", "needs_key"}:
         return 2
     if args.action == "audit" and args.reviewed and not result.get("delivery_ready"):
         return 2

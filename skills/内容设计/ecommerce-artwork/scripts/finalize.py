@@ -77,6 +77,30 @@ def _prepare(rgb, rgba=None):
     return rgb, rgb.min(axis=2) != 255
 
 
+def _faint_edge_shade(lo, pale, tones, drift, window, base):
+    """Allow a narrow, gradually fading exterior shadow, never a light panel."""
+    # A studio shadow is darker than the border and small relative to actual
+    # dark material. Reject isolated light pieces, bright patches and stripes.
+    strong = lo < 225
+    if (drift.sum() > min(lo.size * .02, strong.sum() * .05)
+            or np.any(tones[drift] > base) or np.any(tones[drift] < base - 5)):
+        return False
+    near = ndimage.maximum_filter(strong, size=4 * window + 1)
+    if not near[drift].all():
+        return False
+    # Check touching half-window means in both directions. A sharp step to
+    # another almost-white surface can be a fabric edge. Leave it untouched.
+    half = window // 2
+    zone = ndimage.maximum_filter(drift, size=2 * window + 1)
+    valid = zone & ndimage.minimum_filter(pale, size=half)
+    local = ndimage.uniform_filter(lo.astype(np.float32), size=half)
+    for values, mask in ((local, valid), (local.T, valid.T)):
+        pairs = mask[half:] & mask[:-half]
+        if not pairs.any() or np.any(np.abs(values[half:] - values[:-half])[pairs] >= 3):
+            return False
+    return True
+
+
 def _generated_canvas(rgb):
     """Normalize only a measured, already white studio field. Never infer alpha.
 
@@ -112,10 +136,13 @@ def _generated_canvas(rgb):
     window = max(9, min(lo.shape) // 40)
     continuous = ndimage.minimum_filter(pale, size=window)
     tones = ndimage.uniform_filter(lo.astype(np.float32), size=window)
-    if np.count_nonzero(continuous & (np.abs(tones - base) > 2.75)) > max(4, lo.size * .0001):
-        return _prepare(rgb), "ambiguous_pale_foreground"
+    drift = continuous & (np.abs(tones - base) > 2.75)
     # Include open holes or fringe gaps only where they resemble the border.
     labels, n = ndimage.label(pale)
+    if np.count_nonzero(drift) > max(4, lo.size * .0001):
+        if (not np.all(labels[drift] == labels[0, 0])
+                or not _faint_edge_shade(lo, pale, tones, drift, window, base)):
+            return _prepare(rgb), "ambiguous_pale_foreground"
     weights = np.bincount(labels.ravel())
     sums = np.bincount(labels.ravel(), weights=lo.ravel())
     means = sums / np.maximum(weights, 1)
